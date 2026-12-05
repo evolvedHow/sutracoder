@@ -1,6 +1,6 @@
 // Command sutracoder is an interactive, autonomous agentic CLI coding harness.
 // It launches straight into a TUI and runs a Plan-Act-Observe-Correct loop
-// against an LLM provider (default: the marga proxy) to explore, edit, and test
+// against an LLM provider (default: the marg proxy) to explore, edit, and test
 // code within a workspace under hard bounds. Providers connect lazily via
 // /connect, so the tool always starts even when no proxy is up.
 package main
@@ -37,7 +37,7 @@ func main() {
 func run() error {
 	var (
 		flagConfig     = flag.String("config", "", "path to config.toml (default ~/.config/sutracoder/config.toml)")
-		flagProvider   = flag.String("provider", "", "override provider: marga, openai, anthropic, ollama")
+		flagProvider   = flag.String("provider", "", "override provider: marg, openai, anthropic, ollama")
 		flagModel      = flag.String("model", "", "override model name")
 		flagBaseURL    = flag.String("base-url", "", "override provider base URL")
 		flagMode       = flag.String("mode", "", "autonomous or supervised")
@@ -60,7 +60,7 @@ func run() error {
 	}
 	// Flags override config.
 	if *flagProvider != "" {
-		cfg.Provider = *flagProvider
+		cfg.Provider = config.NormalizeProvider(*flagProvider)
 	}
 	if *flagModel != "" {
 		cfg.Model = *flagModel

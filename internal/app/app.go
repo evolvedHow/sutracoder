@@ -291,7 +291,7 @@ func (a *App) ensureConnected(ctx context.Context) error {
 func (a *App) connectProvider(ctx context.Context, name string) error {
 	a.mu.Lock()
 	cfg := a.cfg
-	cfg.Provider = name
+	cfg.Provider = config.NormalizeProvider(name)
 	// A base_url override was meant for the original provider; drop it on switch
 	// unless it still points at the same scheme family (leave as-is: explicit
 	// --base-url wins). We only reset the provider field here.
@@ -303,7 +303,7 @@ func (a *App) connectProvider(ctx context.Context, name string) error {
 	}
 	a.mu.Lock()
 	a.prov = prov
-	a.cfg.Provider = name
+	a.cfg.Provider = config.NormalizeProvider(name)
 	loop := a.loop
 	a.mu.Unlock()
 	if loop != nil {
@@ -539,7 +539,7 @@ func (a *App) displayModel() string {
 const helpText = `sutracoder commands
   /help              show this help
   /status            provider, model, mode, workspace, session
-  /connect [prov]    connect (or switch to) a provider: llamacpp, marga, openai, anthropic, ollama
+  /connect [prov]    connect (or switch to) a provider: llamacpp, marg, openai, anthropic, ollama
   /provider <name>   alias for /connect <name>
   /model <name>      switch the model (idle only)
   /mode <m>          autonomous | supervised (idle only)
@@ -558,7 +558,7 @@ ctrl+s interrupts a run; restricted actions prompt for approval in supervised mo
 // ---- provider construction ----
 
 // buildProvider constructs the configured provider, resolving credentials from
-// the environment or the vault and preflighting marga's /health endpoint.
+// the environment or the vault and preflighting marg's /health endpoint.
 func buildProvider(ctx context.Context, cfg config.Config) (provider.Provider, error) {
 	switch cfg.Provider {
 	case config.ProviderLlamaCPP:
@@ -573,16 +573,20 @@ func buildProvider(ctx context.Context, cfg config.Config) (provider.Provider, e
 		// was started with --api-key. Resolve it opportunistically.
 		key := vault.ResolveKey(ctx, "LLAMACPP_API_KEY", "llamacpp")
 		return provider.NewOpenAI(provider.OpenAIConfig{Name: "llamacpp", BaseURL: base, APIKey: key}), nil
-	case config.ProviderMarga:
+	case config.ProviderMarg:
 		base := cfg.BaseURL
 		if base == "" {
 			base = "http://127.0.0.1:8010/v1"
 		}
 		if err := pingHealth(ctx, strings.TrimSuffix(base, "/v1")); err != nil {
-			return nil, fmt.Errorf("marga proxy unreachable at %s (%w); start it, run /connect openai, or set a provider", base, err)
+			return nil, fmt.Errorf("marg proxy unreachable at %s (%w); start it, run /connect openai, or set a provider", base, err)
 		}
-		key := vault.ResolveKey(ctx, "MARGA_AUTH_TOKEN", "marga")
-		return provider.NewOpenAI(provider.OpenAIConfig{Name: "marga", BaseURL: base, APIKey: key}), nil
+		key := vault.ResolveKey(ctx, "MARG_AUTH_TOKEN", "marg")
+		if key == "" {
+			// Former name: MARGA_AUTH_TOKEN / vault context "marga".
+			key = vault.ResolveKey(ctx, "MARGA_AUTH_TOKEN", "marga")
+		}
+		return provider.NewOpenAI(provider.OpenAIConfig{Name: "marg", BaseURL: base, APIKey: key}), nil
 	case config.ProviderOpenAI:
 		base := cfg.BaseURL
 		if base == "" {
@@ -633,11 +637,11 @@ func pingHealth(ctx context.Context, base string) error {
 
 // validateProvider rejects an unknown provider name for /connect.
 func validateProvider(name string) error {
-	switch name {
-	case config.ProviderLlamaCPP, config.ProviderMarga, config.ProviderOpenAI, config.ProviderAnthropic, config.ProviderOllama:
+	switch config.NormalizeProvider(name) {
+	case config.ProviderLlamaCPP, config.ProviderMarg, config.ProviderOpenAI, config.ProviderAnthropic, config.ProviderOllama:
 		return nil
 	default:
-		return fmt.Errorf("unknown provider %q (want llamacpp, marga, openai, anthropic, or ollama)", name)
+		return fmt.Errorf("unknown provider %q (want llamacpp, marg, openai, anthropic, or ollama)", name)
 	}
 }
 
@@ -647,8 +651,8 @@ func credentialNames(provider string) (envKey, vaultContext string) {
 	switch provider {
 	case config.ProviderLlamaCPP:
 		return "LLAMACPP_API_KEY", "llamacpp"
-	case config.ProviderMarga:
-		return "MARGA_AUTH_TOKEN", "marga"
+	case config.ProviderMarg:
+		return "MARG_AUTH_TOKEN", "marg"
 	case config.ProviderOpenAI:
 		return "OPENAI_API_KEY", "openai"
 	case config.ProviderAnthropic:

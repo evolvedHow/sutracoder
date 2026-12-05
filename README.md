@@ -11,7 +11,7 @@ turn/token limits and explicit safety rules.
 - **TUI dashboard** — startup logo, live Plan checklist, streaming tool/observation log, status bar.
 - **Default provider: `llamacpp`** — the local llama.cpp server
   (`llama-server`) at `http://127.0.0.1:8080/v1` (OpenAI-compatible, no key
-  needed). `marga`, `openai`, `anthropic`, and `ollama` are explicit opt-in
+  needed). `marg`, `openai`, `anthropic`, and `ollama` are explicit opt-in
   fallbacks via `/connect` or `--provider`.
 - **Structured interaction emission** — every tool call is appended to a JSONL
   sidecar for a downstream self-improvement engine to consume.
@@ -47,7 +47,7 @@ lazily via `/connect`, so the tool always starts even when no proxy is up.
 |---------|--------|
 | `/help` | show all commands |
 | `/status` | provider, model, mode, workspace, session, tokens |
-| `/connect [prov]` | connect / switch provider: `marga`, `openai`, `anthropic`, `ollama` |
+| `/connect [prov]` | connect / switch provider: `marg`, `openai`, `anthropic`, `ollama` |
 | `/provider <name>` | alias for `/connect <name>` |
 | `/model <name>` | switch the model (idle only) |
 | `/mode <m>` | `autonomous` or `supervised` (idle only) |
@@ -76,14 +76,14 @@ by default (a local server); if you started `llama-server` with `--api-key`, set
 `LLAMACPP_API_KEY`. Other providers resolve credentials from the environment
 first, then the central **worker-env** vault:
 
-1. Environment: `LLAMACPP_API_KEY` (optional), `MARGA_AUTH_TOKEN`,
+1. Environment: `LLAMACPP_API_KEY` (optional), `MARG_AUTH_TOKEN`,
    `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`.
 2. Vault: `GET $VAULT_URL/secrets/<context>/<key>` with `Bearer $VAULT_TOKEN`
    (per-provider context, then the shared default context). `VAULT_URL` /
    `VAULT_TOKEN` come from the environment or `~/docker/stack/.env`.
 
 Switch providers at runtime with `/connect <name>` (or `/provider <name>`):
-`llamacpp`, `marga`, `openai`, `anthropic`, `ollama`.
+`llamacpp`, `marg`, `openai`, `anthropic`, `ollama`.
 
 ## Configuration
 

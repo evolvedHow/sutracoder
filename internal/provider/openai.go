@@ -13,12 +13,12 @@ import (
 )
 
 // OpenAIConfig configures the OpenAI-compatible chat-completions adapter.
-// The same adapter serves marga, api.openai.com, and Ollama's /v1 surface
+// The same adapter serves marg, api.openai.com, and Ollama's /v1 surface
 // purely by varying BaseURL and credentials.
 type OpenAIConfig struct {
 	// Name is the canonical provider name reported by Name().
 	Name string
-	// BaseURL is the API root, e.g. "http://127.0.0.1:8010/v1" for marga.
+	// BaseURL is the API root, e.g. "http://127.0.0.1:8010/v1" for marg.
 	BaseURL string
 	// APIKey is sent as a Bearer token; may be empty for unauthenticated
 	// local endpoints such as Ollama.
@@ -333,7 +333,7 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req Request, onDelta func
 // defaultModel returns a sensible default model name per provider.
 func defaultModel(name string) string {
 	switch name {
-	case "marga":
+	case "marg":
 		return "default"
 	case "llamacpp":
 		// llama.cpp serves whatever model it was loaded with and ignores the

@@ -14,7 +14,7 @@ import (
 func newTestApp(t *testing.T) *App {
 	t.Helper()
 	cfg := config.Defaults()
-	cfg.Provider = config.ProviderMarga
+	cfg.Provider = config.ProviderMarg
 	// Port 9 (discard) is never listening, so the health preflight fails fast.
 	cfg.BaseURL = "http://127.0.0.1:9/v1"
 	return New(cfg, nil, nil, "system prompt")
@@ -53,7 +53,7 @@ func TestQuitCommand(t *testing.T) {
 func TestStatusCommand(t *testing.T) {
 	a := newTestApp(t)
 	out, _ := a.HandleCommand("/status")
-	for _, want := range []string{"provider", "marga", "mode", "autonomous", "workspace", "state"} {
+	for _, want := range []string{"provider", "marg", "mode", "autonomous", "workspace", "state"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("/status missing %q in %q", want, out)
 		}
@@ -97,10 +97,10 @@ func TestModelSwitchWhenIdle(t *testing.T) {
 }
 
 func TestAuthReportsMissingKeyWithoutLeaking(t *testing.T) {
-	t.Setenv("MARGA_AUTH_TOKEN", "")
+	t.Setenv("MARG_AUTH_TOKEN", "")
 	a := newTestApp(t)
 	out, _ := a.HandleCommand("/auth")
-	if !strings.Contains(out, "MARGA_AUTH_TOKEN") {
+	if !strings.Contains(out, "MARG_AUTH_TOKEN") {
 		t.Errorf("auth should name the env var, got %q", out)
 	}
 	if strings.Contains(out, "fake-secret-value") {

@@ -8,7 +8,7 @@
 - **TUI Framework:** `Bubble Tea` (by Charm.sh) for the main loop, `Lip Gloss` for styling, and `Bubbles` for UI components.
 - **LLM Integration:** Standard `net/http` behind a `Provider` interface with five named providers:
   - **`llamacpp` (default):** the user's local llama.cpp server (`llama-server`) on the Windows host at `http://127.0.0.1:8080/v1`, reachable from WSL via mirrored networking. OpenAI-compatible surface, streaming supported, **no API key by default** (optional `LLAMACPP_API_KEY` if the server was started with `--api-key`). This is the user's actual LLM runtime and the default.
-  - **`marga`:** the homelab LLM routing proxy at `http://127.0.0.1:8010/v1` (OpenAI-compatible, auth via `MARGA_AUTH_TOKEN`). Handles multi-backend routing, failover, and cost control when explicitly selected.
+  - **`marg`:** the homelab LLM routing proxy at `http://127.0.0.1:8010/v1` (OpenAI-compatible, auth via `MARG_AUTH_TOKEN`). Handles multi-backend routing, failover, and cost control when explicitly selected.
   - **`openai`**, **`anthropic`**, **`ollama`:** direct provider adapters for when a direct connection is explicitly wanted.
   - No heavy frameworks. Adapters normalize provider wire formats (function-calling schemas, streaming events) into one internal `ToolCall` / `AssistantMessage` model.
 - **Persistence:** `modernc.org/sqlite` (a CGO-free SQLite port) to ensure the binary is statically linked and portable.
@@ -118,8 +118,8 @@ Sutracoder is the interaction source for a separate, background **self-improving
 ## 5. Config, Secrets & Diagnostics
 - **Config:** Provider, model, base URL, limits, and mode from a config file (`~/.config/sutracoder/config.toml`) with env-var overrides (`SUTRACODER_*`). Precedence: flags > env > file > defaults. Data lives in `~/.local/share/sutracoder/` (SQLite DB, diagnostics log).
 - **Default provider is `llamacpp`** at `http://127.0.0.1:8080/v1` (the local llama.cpp server, no key required). Providers connect **lazily** — the TUI always starts even when no server is up; the first submit (or `/connect`) pings `/health` and reports any failure in the log panel without crashing (no silent fallback to other providers — the user opts in with `/connect openai` or `--provider`).
-- **API Keys:** Read from environment only (`LLAMACPP_API_KEY` optional, `MARGA_AUTH_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Never hardcoded, never logged.
-- **Vault integration:** Keys absent from the environment are fetched from the central `worker-env` Cloudflare Worker vault — `GET $VAULT_URL/secrets/<context>/<key>` with `Bearer $VAULT_TOKEN`, returning JSON `{"value": "..."}`. Contexts: the provider's own context first (e.g. `marga/MARGA_AUTH_TOKEN`), then the shared default context. `VAULT_URL`/`VAULT_TOKEN` are read from the environment or, as a fallback, sourced from `~/docker/stack/.env`. Vault lookups happen once at startup, with a short (5s) timeout, and only when the env var is missing; a vault outage degrades to "provider not configured", never to a hang.
+- **API Keys:** Read from environment only (`LLAMACPP_API_KEY` optional, `MARG_AUTH_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Never hardcoded, never logged.
+- **Vault integration:** Keys absent from the environment are fetched from the central `worker-env` Cloudflare Worker vault — `GET $VAULT_URL/secrets/<context>/<key>` with `Bearer $VAULT_TOKEN`, returning JSON `{"value": "..."}`. Contexts: the provider's own context first (e.g. `marg/MARG_AUTH_TOKEN`), then the shared default context. `VAULT_URL`/`VAULT_TOKEN` are read from the environment or, as a fallback, sourced from `~/docker/stack/.env`. Vault lookups happen once at startup, with a short (5s) timeout, and only when the env var is missing; a vault outage degrades to "provider not configured", never to a hang.
 - **Diagnostics:** Structured logs (slog) to `~/.local/share/sutracoder/sutracoder.log` (not the TUI log panel) capturing every tool call, raw provider request/response metadata (never keys), and loop decisions — for debugging agent behavior post-hoc.
 
 ## 6. Testing & Distribution (Exit Criteria)
@@ -130,7 +130,7 @@ Sutracoder is the interaction source for a separate, background **self-improving
 - **Distribution:** `goreleaser` produces static binaries (linux/darwin/windows) — static linking is a stated goal and must be verified (`file` / no dynamic deps).
 
 ## 7. Implementation Roadmap (headless-first)
-1. **Step 1:** Go module init; `Provider` interface + the OpenAI-compatible adapter (serves `llamacpp`, `marga`, `openai`, and `ollama` via base-URL override) with streaming; then the `anthropic` adapter.
+1. **Step 1:** Go module init; `Provider` interface + the OpenAI-compatible adapter (serves `llamacpp`, `marg`, `openai`, and `ollama` via base-URL override) with streaming; then the `anthropic` adapter.
 2. **Step 2:** Tool engine: `Tool` interface, the 8 tools, truncation policy, path confinement, denylist.
 3. **Step 3:** `AgentLoop` headless: Plan → Act → Observe cycle, loop bounds, error taxonomy, cancellation. Golden-loop tests land here.
 4. **Step 4:** Provider hardening: retry/backoff, usage accounting, `/health` preflight, vault-based key resolution.

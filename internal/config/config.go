@@ -19,11 +19,22 @@ const (
 	// on the Windows host at http://127.0.0.1:8080/v1, reachable from WSL via
 	// mirrored networking. It speaks the OpenAI-compatible API and needs no key.
 	ProviderLlamaCPP  = "llamacpp"
-	ProviderMarga     = "marga"
+	ProviderMarg      = "marg"
 	ProviderOpenAI    = "openai"
 	ProviderAnthropic = "anthropic"
 	ProviderOllama    = "ollama"
 )
+
+// LegacyProviderMarg is marg's former name, still accepted as an alias.
+const LegacyProviderMarg = "marga"
+
+// NormalizeProvider maps a provider alias to its canonical name.
+func NormalizeProvider(name string) string {
+	if name == LegacyProviderMarg {
+		return ProviderMarg
+	}
+	return name
+}
 
 // Config is the fully-resolved runtime configuration.
 type Config struct {
@@ -113,7 +124,7 @@ func applyEnv(cfg *Config) {
 			fn(v)
 		}
 	}
-	set("SUTRACODER_PROVIDER", func(v string) { cfg.Provider = v })
+	set("SUTRACODER_PROVIDER", func(v string) { cfg.Provider = NormalizeProvider(v) })
 	set("SUTRACODER_MODEL", func(v string) { cfg.Model = v })
 	set("SUTRACODER_BASE_URL", func(v string) { cfg.BaseURL = v })
 	set("SUTRACODER_MODE", func(v string) { cfg.Mode = v })
@@ -142,9 +153,9 @@ func setInt(key string, dst *int) {
 // Validate checks config invariants.
 func (c Config) Validate() error {
 	switch c.Provider {
-	case ProviderLlamaCPP, ProviderMarga, ProviderOpenAI, ProviderAnthropic, ProviderOllama:
+	case ProviderLlamaCPP, ProviderMarg, ProviderOpenAI, ProviderAnthropic, ProviderOllama:
 	default:
-		return fmt.Errorf("unknown provider %q (want llamacpp, marga, openai, anthropic, or ollama)", c.Provider)
+		return fmt.Errorf("unknown provider %q (want llamacpp, marg, openai, anthropic, or ollama)", c.Provider)
 	}
 	switch c.Mode {
 	case "autonomous", "supervised":
