@@ -8,6 +8,7 @@ package agent
 import (
 	"encoding/json"
 
+	"sutracoder/internal/provider"
 	"sutracoder/internal/tools"
 )
 
@@ -16,15 +17,17 @@ type State string
 
 // Agent states.
 const (
-	StateIdle      State = "Idle"
-	StateThinking  State = "Thinking"
-	StateStreaming State = "Streaming"
-	StateExecuting State = "Executing"
-	StateAwaiting  State = "Awaiting approval"
-	StateStopped   State = "Stopped"
-	StateCompleted State = "Completed"
-	StateLimitHit  State = "Limit reached"
-	StateError     State = "Error"
+	StateIdle       State = "Idle"
+	StateThinking   State = "Thinking"
+	StateStreaming  State = "Streaming"
+	StateExecuting  State = "Executing"
+	StateAwaiting   State = "Awaiting approval"
+	StateStopped    State = "Stopped"
+	StateCompleted  State = "Completed"
+	StateLimitHit   State = "Limit reached"
+	StateError      State = "Error"
+	StateCompacting State = "Compacting"
+	StateConnecting State = "Connecting"
 )
 
 // EventKind discriminates events pushed to the sink.
@@ -48,6 +51,17 @@ const (
 	// EventSystem carries feedback lines from slash commands and the runtime
 	// (connection status, errors, hints) that should appear in the log.
 	EventSystem
+	// EventStreamReset discards partially streamed text before a retry.
+	EventStreamReset
+	// EventCompacted reports that older history was summarized.
+	EventCompacted
+	// EventClear asks the UI to clear the transcript (new session).
+	EventClear
+	// EventUserMessage replays a stored user message (resume).
+	EventUserMessage
+	// EventRunEnd is emitted by the controller when a background run
+	// finishes (Err holds its error, if any).
+	EventRunEnd
 )
 
 // Approval carries a pending restricted-tool confirmation from the agent
@@ -55,9 +69,23 @@ const (
 type Approval struct {
 	// Call describes the action awaiting confirmation.
 	Call tools.Call
-	// Reply receives the user's decision (true = allow). Buffered size 1.
-	Reply chan bool
+	// Reply receives the user's decision. Buffered size 1.
+	Reply chan Decision
 }
+
+// Decision is the user's answer to an approval prompt.
+type Decision int
+
+// Approval decisions.
+const (
+	// Deny rejects this call.
+	Deny Decision = iota
+	// Allow permits this call once.
+	Allow
+	// AllowSession permits this tool for the rest of the session (never
+	// offered for dangerous commands).
+	AllowSession
+)
 
 // Event is one notification from the loop to the UI (or test harness).
 type Event struct {
@@ -67,6 +95,8 @@ type Event struct {
 	State State
 	// Text holds streamed deltas and assistant text.
 	Text string
+	// ToolID correlates EventToolStart/EventToolEnd for parallel calls.
+	ToolID string
 	// ToolName and ToolArgs describe the in-flight/complete tool on tool events.
 	ToolName string
 	ToolArgs json.RawMessage
@@ -80,6 +110,10 @@ type Event struct {
 	Fatal bool
 	// Approval is set on EventApproval.
 	Approval *Approval
+	// Completed marks the EventDone emitted after complete_goal.
+	Completed bool
+	// Usage is set on EventAssistantText with that turn's token usage.
+	Usage provider.Usage
 }
 
 // Sink receives events from the loop. It must not block indefinitely; the loop

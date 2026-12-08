@@ -1,0 +1,134 @@
+# providers.yaml — built-in provider presets for this brand.
+#
+# A preset is data, not code: an endpoint that speaks one of two wire
+# protocols (kind: openai | anthropic). Users can still override any preset or
+# add new endpoints with [providers.<name>] tables in config.toml, and any
+# models.dev catalog provider resolves without being listed here.
+#
+# In a --brand-dir override, a preset listed there replaces the embedded one
+# of the same name wholesale; set `disabled: true` to drop a preset.
+
+# Provider used when neither config, env, flag nor last-used state picks one.
+default: llamacpp
+
+# Alternate spellings accepted anywhere a provider name is.
+aliases:
+  marga: marg
+  llama.cpp: llamacpp
+  llama-cpp: llamacpp
+  llama: llamacpp
+  claude: anthropic
+
+presets:
+  llamacpp:
+    kind: openai
+    base_url: http://127.0.0.1:8080/v1
+    key_env: [LLAMACPP_API_KEY]
+    local: true
+    # flavor enables server-specific probing: llamacpp (loaded model, context
+    # size and template tool support via /props), ollama (honours host_env).
+    flavor: llamacpp
+    description: "local llama.cpp server (router mode: models discovered from /v1/models)"
+    # hint is appended to the "cannot reach" error for local providers.
+    hint: start it with llama-start (Windows host) or /connect another provider
+  ollama:
+    kind: openai
+    base_url: http://127.0.0.1:11434/v1
+    key_env: [OLLAMA_API_KEY]
+    local: true
+    flavor: ollama
+    # host_env names an env var with "host:port" that replaces base_url.
+    host_env: OLLAMA_HOST
+    description: Ollama (honours $OLLAMA_HOST, e.g. a LAN box)
+    hint: "set OLLAMA_HOST or [providers.ollama] base_url (e.g. http://192.168.0.67:11434/v1)"
+  marg:
+    kind: openai
+    base_url: http://127.0.0.1:8010/v1
+    key_env: [MARG_AUTH_TOKEN, MARGA_AUTH_TOKEN]
+    local: true
+    description: homelab marg routing proxy
+    hint: start the marg stack or /connect another provider
+  openai:
+    kind: openai
+    base_url: https://api.openai.com/v1
+    key_env: [OPENAI_API_KEY]
+    default_model: gpt-5-mini
+    description: OpenAI API
+  anthropic:
+    kind: anthropic
+    base_url: https://api.anthropic.com
+    key_env: [ANTHROPIC_API_KEY]
+    default_model: claude-sonnet-5-5
+    description: Anthropic Messages API (prompt caching on)
+  deepinfra:
+    kind: openai
+    base_url: https://api.deepinfra.com/v1/openai
+    key_env: [DEEPINFRA_API_KEY, DEEPINFRA_TOKEN]
+    default_model: Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo
+    description: DeepInfra PAYG (OpenAI-compatible)
+  opencode-go:
+    kind: openai
+    base_url: https://opencode.ai/inference/go/openai/v1
+    key_env: [OPENCODE_API_KEY]
+    default_model: kimi-k3.1-pro
+    description: OpenCode Go subscription models
+  opencode:
+    kind: openai
+    base_url: https://opencode.ai/inference/openai/v1
+    key_env: [OPENCODE_API_KEY]
+    description: OpenCode Zen PAYG
+  openrouter:
+    kind: openai
+    base_url: https://openrouter.ai/api/v1
+    key_env: [OPENROUTER_API_KEY]
+    description: OpenRouter (hundreds of models, PAYG)
+  groq:
+    kind: openai
+    base_url: https://api.groq.com/openai/v1
+    key_env: [GROQ_API_KEY]
+    description: Groq
+  together:
+    kind: openai
+    base_url: https://api.together.xyz/v1
+    key_env: [TOGETHER_API_KEY]
+    # catalog_id is the models.dev provider id when it differs from the name.
+    catalog_id: togetherai
+    description: Together AI
+  fireworks:
+    kind: openai
+    base_url: https://api.fireworks.ai/inference/v1
+    key_env: [FIREWORKS_API_KEY]
+    catalog_id: fireworks-ai
+    description: Fireworks AI
+  deepseek:
+    kind: openai
+    base_url: https://api.deepseek.com/v1
+    key_env: [DEEPSEEK_API_KEY]
+    default_model: deepseek-chat
+    description: DeepSeek
+  mistral:
+    kind: openai
+    base_url: https://api.mistral.ai/v1
+    key_env: [MISTRAL_API_KEY]
+    description: Mistral
+  gemini:
+    kind: openai
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    key_env: [GEMINI_API_KEY, GOOGLE_API_KEY]
+    catalog_id: google
+    description: Google Gemini (OpenAI-compatible surface)
+  xai:
+    kind: openai
+    base_url: https://api.x.ai/v1
+    key_env: [XAI_API_KEY]
+    description: xAI Grok
+  cerebras:
+    kind: openai
+    base_url: https://api.cerebras.ai/v1
+    key_env: [CEREBRAS_API_KEY]
+    description: Cerebras
+  ollama-cloud:
+    kind: openai
+    base_url: https://ollama.com/v1
+    key_env: [OLLAMA_API_KEY]
+    description: Ollama Cloud

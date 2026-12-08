@@ -4,190 +4,238 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+
+	"sutracoder/internal/branding"
 )
 
-// grepTool implements grep_search(query, path?, glob?) with a three-tier
-// fallback: ripgrep → grep → a pure-Go walk so the tool degrades gracefully
-// when neither external binary is present.
+// grepTool implements grep_search(query, path?, glob?, ignore_case?) with a
+// three-tier fallback: ripgrep → grep → a pure-Go walk so the tool degrades
+// gracefully when neither external binary is present. Paths in the output are
+// workspace-relative to save tokens.
 type grepTool struct{ e *Engine }
 
 func (t *grepTool) Name() string { return "grep_search" }
 func (t *grepTool) Description() string {
-	return "Search file contents for a regex pattern. Uses ripgrep or grep when available; falls back to a built-in search. Results are capped."
+	return "Search file contents for a regular expression. Returns path:line:text matches (workspace-relative), capped at 200 lines. Respects .gitignore when ripgrep is available."
 }
 func (t *grepTool) JSONSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"path":  map[string]any{"type": "string", "description": "Directory or file to search; default the workspace root"},
-			"query": map[string]any{"type": "string", "description": "Regular expression to search for"},
-			"glob":  map[string]any{"type": "string", "description": "Optional filename glob filter, e.g. *.go"},
+			"query":       map[string]any{"type": "string", "description": "Regular expression to search for"},
+			"path":        map[string]any{"type": "string", "description": "Directory or file to search; default the workspace root"},
+			"glob":        map[string]any{"type": "string", "description": "Optional filename glob filter, e.g. *.go"},
+			"ignore_case": map[string]any{"type": "boolean", "description": "Case-insensitive match"},
 		},
 		"required": []string{"query"},
 	}
 }
 
-const grepMaxResults = 200
+// binaryOnce caches external-binary discovery (LookPath walks $PATH).
+var (
+	binaryOnce sync.Once
+	hasRg      bool
+	hasGrep    bool
+)
+
+func detectBinaries() {
+	binaryOnce.Do(func() {
+		_, err := exec.LookPath("rg")
+		hasRg = err == nil
+		_, err = exec.LookPath("grep")
+		hasGrep = err == nil
+	})
+}
+
+type grepArgs struct {
+	Path       string `json:"path"`
+	Query      string `json:"query"`
+	Glob       string `json:"glob"`
+	IgnoreCase bool   `json:"ignore_case"`
+}
 
 func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) Result {
-	var a struct {
-		Path  string `json:"path"`
-		Query string `json:"query"`
-		Glob  string `json:"glob"`
-	}
+	var a grepArgs
 	if err := json.Unmarshal(args, &a); err != nil {
-		return Result{Status: StatusFailure, ToolError: "invalid arguments", Stderr: err.Error()}
+		return failf("invalid arguments", "invalid arguments: %v", err)
 	}
 	if a.Query == "" {
-		return Result{Status: StatusFailure, ToolError: "empty query", Stderr: "query must not be empty"}
+		return failf("empty query", "query must not be empty")
 	}
-	searchRoot := t.e.Root
+	target := "."
 	if a.Path != "" {
 		abs, err := t.e.resolvePath(a.Path)
 		if err != nil {
-			return Result{Status: StatusFailure, ToolError: err.Error(), Stderr: err.Error()}
+			return fail(err.Error())
 		}
-		searchRoot = abs
+		target = t.e.relPath(abs)
 	}
-
-	if out, ok := t.tryRipgrep(ctx, searchRoot, a.Query, a.Glob); ok {
-		return out
+	detectBinaries()
+	if hasRg {
+		if out, ok := t.external(ctx, "rg", t.rgArgs(a, target)); ok {
+			return out
+		}
 	}
-	if out, ok := t.tryGrep(ctx, searchRoot, a.Query, a.Glob); ok {
-		return out
+	if hasGrep {
+		if out, ok := t.external(ctx, "grep", t.grepArgs(a, target)); ok {
+			return out
+		}
 	}
-	return t.pureGo(ctx, searchRoot, a.Query, a.Glob)
+	return t.pureGo(ctx, filepath.Join(t.e.Root, target), a)
 }
 
-func (t *grepTool) tryRipgrep(ctx context.Context, root, query, glob string) (Result, bool) {
-	if _, err := exec.LookPath("rg"); err != nil {
-		return Result{}, false
+func (t *grepTool) rgArgs(a grepArgs, target string) []string {
+	argv := []string{"--no-heading", "--line-number", "--color", "never", "--max-columns=300", "--max-columns-preview", "--max-count=50"}
+	if a.IgnoreCase {
+		argv = append(argv, "-i")
 	}
-	argv := []string{"--no-heading", "--line-number", "--color", "never",
-		fmt.Sprintf("--max-count=%d", grepMaxResults), "--max-columns=300", "-e", query}
-	if glob != "" {
-		argv = append(argv, "--glob", glob)
+	if a.Glob != "" {
+		argv = append(argv, "--glob", a.Glob)
 	}
-	argv = append(argv, root)
-	cmd := exec.CommandContext(ctx, "rg", argv...)
+	return append(argv, "-e", a.Query, "--", target)
+}
+
+func (t *grepTool) grepArgs(a grepArgs, target string) []string {
+	argv := []string{"-rnIE", "--color=never", "-m", "50"}
+	for _, d := range limits().SkipDirs {
+		argv = append(argv, "--exclude-dir="+d)
+	}
+	if a.IgnoreCase {
+		argv = append(argv, "-i")
+	}
+	if a.Glob != "" {
+		argv = append(argv, "--include", a.Glob)
+	}
+	return append(argv, "-e", a.Query, "--", target)
+}
+
+// external runs rg/grep in the workspace root. ok=false means "try the next
+// tier" (unexpected failure); exit 1 is "no matches"; exit 2 with a regex
+// error is reported to the model.
+func (t *grepTool) external(ctx context.Context, bin string, argv []string) (Result, bool) {
+	cmd := exec.CommandContext(ctx, bin, argv...)
+	cmd.Dir = t.e.Root
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if err != nil {
-		if ee, isExit := err.(*exec.ExitError); isExit && ee.ExitCode() == 1 {
-			return Result{Status: StatusSuccess, Stdout: "no matches"}, true // rg exit 1 = no match
-		}
-		if ctx.Err() != nil {
-			return Result{Status: StatusInterrupted, Stderr: "interrupted"}, true
-		}
-		return Result{}, false // fall through to next tier on other errors
+	if ctx.Err() != nil {
+		return Result{Status: StatusInterrupted}, true
 	}
-	s, tr := truncate(string(out), t.e.MaxOutputBytes)
-	return Result{Status: StatusSuccess, Stdout: s, Truncated: tr}, true
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			switch {
+			case ee.ExitCode() == 1:
+				return Result{Status: StatusSuccess, Stdout: "no matches"}, true
+			case len(out) > 0:
+				// Partial results (e.g. unreadable files) are still useful.
+			case strings.Contains(stderr.String(), "regex"):
+				return failf("invalid regex", "%s", strings.TrimSpace(stderr.String())), true
+			default:
+				return Result{}, false
+			}
+		} else {
+			return Result{}, false
+		}
+	}
+	return t.finish(string(out)), true
 }
 
-func (t *grepTool) tryGrep(ctx context.Context, root, query, glob string) (Result, bool) {
-	if _, err := exec.LookPath("grep"); err != nil {
-		return Result{}, false
+// finish caps the result to the grep_max_results limit and the byte budget.
+func (t *grepTool) finish(out string) Result {
+	lines := strings.SplitAfter(out, "\n")
+	more := false
+	if len(lines) > limits().GrepMaxResults+1 {
+		lines = lines[:limits().GrepMaxResults]
+		more = true
 	}
-	argv := []string{"-rn", "--color=never", "-E", "-e", query}
-	if glob != "" {
-		argv = append(argv, "--include", glob)
+	s := strings.TrimPrefix(strings.Join(lines, ""), "./")
+	s = strings.ReplaceAll(s, "\n./", "\n")
+	if more {
+		s += fmt.Sprintf("[more than %d matching lines; narrow the query, path, or glob]\n", limits().GrepMaxResults)
 	}
-	argv = append(argv, root)
-	cmd := exec.CommandContext(ctx, "grep", argv...)
-	out, err := cmd.Output()
-	if err != nil {
-		if ee, isExit := err.(*exec.ExitError); isExit && ee.ExitCode() == 1 {
-			return Result{Status: StatusSuccess, Stdout: "no matches"}, true
-		}
-		if ctx.Err() != nil {
-			return Result{Status: StatusInterrupted, Stderr: "interrupted"}, true
-		}
-		return Result{}, false
-	}
-	s, tr := truncate(string(out), t.e.MaxOutputBytes)
-	return Result{Status: StatusSuccess, Stdout: s, Truncated: tr}, true
+	s, tr := truncate(s, t.e.MaxOutputBytes)
+	return Result{Status: StatusSuccess, Stdout: s, Truncated: tr || more}
 }
 
-func (t *grepTool) pureGo(ctx context.Context, root, query, glob string) Result {
-	re, err := regexp.Compile(query)
+func (t *grepTool) pureGo(ctx context.Context, root string, a grepArgs) Result {
+	q := a.Query
+	if a.IgnoreCase {
+		q = "(?i)" + q
+	}
+	re, err := regexp.Compile(q)
 	if err != nil {
-		return Result{Status: StatusFailure, ToolError: "invalid regex", Stderr: err.Error()}
+		return failf("invalid regex", "%v", err)
 	}
 	var b strings.Builder
 	matches := 0
-	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	errStop := errors.New("stop")
+	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip unreadable entries
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if info.IsDir() {
-			if skipDir(info.Name()) {
+		if d.IsDir() {
+			if path != root && skipDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if glob != "" {
-			if ok, _ := filepath.Match(glob, info.Name()); !ok {
+		if a.Glob != "" {
+			if ok, _ := filepath.Match(a.Glob, d.Name()); !ok {
 				return nil
 			}
 		}
-		if info.Size() > 2*1024*1024 { // skip huge files
+		info, err := d.Info()
+		if err != nil || info.Size() > 2*1024*1024 {
 			return nil
 		}
 		f, oerr := os.Open(path)
 		if oerr != nil {
 			return nil
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lineNo := 0
 		for sc.Scan() {
 			lineNo++
 			line := sc.Text()
+			if strings.IndexByte(line, 0) >= 0 {
+				return nil // binary
+			}
 			if re.MatchString(line) {
-				fmt.Fprintf(&b, "%s:%d:%s\n", path, lineNo, truncateLine(line, 300))
+				fmt.Fprintf(&b, "%s:%d:%s\n", t.e.relPath(path), lineNo, firstN(line, 300))
 				matches++
-				if matches >= grepMaxResults {
-					return fmt.Errorf("max results reached")
+				if matches > limits().GrepMaxResults {
+					return errStop
 				}
 			}
 		}
 		return nil
 	})
-	if walkErr != nil && !strings.Contains(walkErr.Error(), "max results") && ctx.Err() == nil {
-		return Result{Status: StatusFailure, ToolError: walkErr.Error(), Stderr: walkErr.Error()}
-	}
 	if ctx.Err() != nil {
-		return Result{Status: StatusInterrupted, Stderr: "interrupted"}
+		return Result{Status: StatusInterrupted}
+	}
+	if walkErr != nil && !errors.Is(walkErr, errStop) {
+		return fail(walkErr.Error())
 	}
 	if matches == 0 {
 		return Result{Status: StatusSuccess, Stdout: "no matches"}
 	}
-	s, tr := truncate(b.String(), t.e.MaxOutputBytes)
-	return Result{Status: StatusSuccess, Stdout: s, Truncated: tr}
+	return t.finish(b.String())
 }
 
-// skipDir reports whether a directory name should be pruned from searches.
-func skipDir(name string) bool {
-	switch name {
-	case "node_modules", ".git", "vendor", "bin", "obj", "dist", "target", ".venv", "__pycache__":
-		return true
-	}
-	return false
-}
-
-func truncateLine(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	return s[:max] + "…"
-}
+// skipDir reports whether a directory name should be pruned from searches
+// (brand.yaml tools.skip_dirs).
+func skipDir(name string) bool { return branding.Current().Tools.SkipDir(name) }

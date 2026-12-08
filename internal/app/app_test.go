@@ -17,7 +17,13 @@ func newTestApp(t *testing.T) *App {
 	cfg.Provider = config.ProviderMarg
 	// Port 9 (discard) is never listening, so the health preflight fails fast.
 	cfg.BaseURL = "http://127.0.0.1:9/v1"
-	return New(cfg, nil, nil, "system prompt")
+	cfg.DataDir = t.TempDir()
+	cfg.Workspace = t.TempDir()
+	cfg.VaultContexts = nil
+	t.Setenv("VAULT_URL", "")
+	t.Setenv("VAULT_TOKEN", "")
+	t.Setenv("HOME", t.TempDir()) // no vault .env, no global commands
+	return New(cfg, nil, nil, Options{SystemPrompt: "system prompt"})
 }
 
 func TestHelpCommand(t *testing.T) {
@@ -97,10 +103,14 @@ func TestModelSwitchWhenIdle(t *testing.T) {
 }
 
 func TestAuthReportsMissingKeyWithoutLeaking(t *testing.T) {
-	t.Setenv("MARG_AUTH_TOKEN", "")
+	t.Setenv("OPENAI_API_KEY", "")
 	a := newTestApp(t)
+	a.HandleCommand("/model openai/gpt-x") // switches provider asynchronously (fails: no key)
+	a.mu.Lock()
+	a.cfg.Provider = "openai"
+	a.mu.Unlock()
 	out, _ := a.HandleCommand("/auth")
-	if !strings.Contains(out, "MARG_AUTH_TOKEN") {
+	if !strings.Contains(out, "OPENAI_API_KEY") {
 		t.Errorf("auth should name the env var, got %q", out)
 	}
 	if strings.Contains(out, "fake-secret-value") {
@@ -119,7 +129,7 @@ func TestSubmitWithoutProviderEmitsConnectionFailure(t *testing.T) {
 	for {
 		select {
 		case ev := <-a.Events():
-			if ev.Kind == agent.EventSystem && strings.Contains(ev.Text, "connection failed") {
+			if ev.Kind == agent.EventError && strings.Contains(ev.Err.Error(), "unreachable") {
 				if a.Connected() {
 					t.Error("should not report connected")
 				}

@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math/rand/v2"
+	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"sutracoder/internal/branding"
 	"sutracoder/internal/config"
 	"sutracoder/internal/provider"
 	"sutracoder/internal/store"
@@ -22,11 +27,54 @@ import (
 type ErrFatal struct{ Err error }
 
 // Error implements the error interface.
-func (e ErrFatal) Error() string { return "fatal: " + e.Err.Error() }
+func (e ErrFatal) Error() string { return e.Err.Error() }
+
+// Unwrap exposes the cause for errors.Is/As.
 func (e ErrFatal) Unwrap() error { return e.Err }
 
+// ErrLimit reports that a per-run bound (turns or tokens) stopped the run.
+// The session stays valid: the next message continues it.
+type ErrLimit struct{ Reason string }
+
+// Error implements the error interface.
+func (e ErrLimit) Error() string { return e.Reason }
+
 // maxProviderRetries bounds transient-error retries within one turn.
-const maxProviderRetries = 3
+func maxProviderRetries() int {
+	if n := branding.Current().Agent.ProviderRetries; n > 0 {
+		return n
+	}
+	return 4
+}
+
+// interruptedObservation is the synthetic result recorded for tool calls that
+// never ran (run stopped, or complete_goal ended the batch early). Without it
+// the next request would carry an assistant tool_call with no result, which
+// every provider rejects.
+const interruptedObservation = "status: INTERRUPTED\n(the tool did not run: the previous run was stopped before it executed)\n"
+
+// Limits are model-dependent bounds the controller resolves from the catalog
+// or server and hands to the loop.
+type Limits struct {
+	// ContextLimit is the context window in tokens.
+	ContextLimit int
+	// MaxOutput caps each completion.
+	MaxOutput int
+	// ReasoningEcho names the field used to send reasoning back ("" = never).
+	ReasoningEcho string
+}
+
+// Stats is a snapshot of session accounting for the status bar and /cost.
+type Stats struct {
+	// Turn is the number of provider calls made in this session.
+	Turn int
+	// Usage is cumulative token usage for the session.
+	Usage provider.Usage
+	// ContextTokens is the size of the most recent prompt (context fill).
+	ContextTokens int
+	// ContextLimit is the active context window.
+	ContextLimit int
+}
 
 // Loop is a single agent session's execution engine.
 type Loop struct {
@@ -37,21 +85,31 @@ type Loop struct {
 	log    *slog.Logger
 	sink   Sink
 
-	// mu guards the fields the UI polls (sessionID, goal, turn, tokens) and the
-	// pendingUser interjection queue, which the UI writes and the loop swaps.
-	mu          sync.Mutex
-	sessionID   string
-	goal        string
-	turn        int
-	tokensIn    int
-	tokensOut   int
-	pendingUser []string
+	// mu guards everything the UI polls and the pendingUser queue.
+	mu            sync.Mutex
+	sessionID     string
+	goal          string
+	turn          int
+	usage         provider.Usage
+	contextTokens int
+	limits        Limits
+	pendingUser   []string
 
-	// messages is owned exclusively by the loop goroutine after Start/Resume.
+	// messages is owned by the loop goroutine while a run is active; the
+	// controller only touches it (Compact, Retry) while idle.
 	messages []provider.Message
+	// estimateBase is len(messages) when contextTokens was last measured.
+	estimateBase int
 	// lastFailed marks that the previous tool interaction failed, so the next
 	// one is flagged corrected=true for the downstream engine.
 	lastFailed bool
+	// recentCalls holds signatures of the latest tool calls (doom-loop guard).
+	recentCalls []string
+	// fabricationNudges counts corrections sent this run for invented
+	// <tool_response> text (bounded so a stubborn model cannot loop).
+	fabricationNudges int
+	// lastReasoning is the chain-of-thought of the current assistant turn.
+	lastReasoning string
 }
 
 // New builds a Loop. A nil sink or store is tolerated (events dropped / no
@@ -63,7 +121,9 @@ func New(cfg config.Config, prov provider.Provider, engine *tools.Engine, st *st
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Loop{cfg: cfg, prov: prov, engine: engine, store: st, log: log, sink: sink}
+	l := &Loop{cfg: cfg, prov: prov, engine: engine, store: st, log: log, sink: sink}
+	l.limits = Limits{ContextLimit: cfg.ContextLimit, MaxOutput: cfg.MaxOutputTokens}
+	return l
 }
 
 // SessionID returns the current session identifier.
@@ -77,7 +137,7 @@ func (l *Loop) SessionID() string {
 func (l *Loop) Active() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.sessionID != ""
+	return l.sessionID != "" || len(l.messages) > 0
 }
 
 // SetProvider swaps the provider for subsequent turns. Call only while idle.
@@ -94,10 +154,17 @@ func (l *Loop) SetModel(m string) {
 	l.cfg.Model = m
 }
 
+// SetLimits installs model-dependent bounds.
+func (l *Loop) SetLimits(lim Limits) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = lim
+}
+
 // SetMode toggles the engine's approval gate (autonomous vs supervised).
 func (l *Loop) SetMode(mode string) {
 	if l.engine != nil {
-		l.engine.Supervised = mode == "supervised"
+		l.engine.Supervised = mode == config.ModeSupervised
 	}
 }
 
@@ -108,11 +175,18 @@ func (l *Loop) Goal() string {
 	return l.goal
 }
 
+// Stats returns a snapshot of session accounting.
+func (l *Loop) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Stats{Turn: l.turn, Usage: l.usage, ContextTokens: l.contextTokens, ContextLimit: l.contextLimitLocked()}
+}
+
 // TokensUsed returns cumulative prompt+completion tokens.
 func (l *Loop) TokensUsed() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.tokensIn + l.tokensOut
+	return l.usage.PromptTokens + l.usage.CompletionTokens
 }
 
 // Turn returns the number of completed provider calls.
@@ -129,85 +203,103 @@ func (l *Loop) Inject(text string) {
 	l.pendingUser = append(l.pendingUser, text)
 }
 
-// addUsage records token usage for the current turn.
-func (l *Loop) addUsage(in, out int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.tokensIn += in
-	l.tokensOut += out
+// Messages returns a copy of the live conversation (idle only).
+func (l *Loop) Messages() []provider.Message {
+	return append([]provider.Message(nil), l.messages...)
 }
 
-// incTurn advances the turn counter.
-func (l *Loop) incTurn() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.turn++
+func (l *Loop) contextLimitLocked() int {
+	if l.limits.ContextLimit > 0 {
+		return l.limits.ContextLimit
+	}
+	return 32_000
 }
 
-// startFresh initializes per-session counters and the goal under lock.
-func (l *Loop) startFresh(goal string) {
+// recordUsage folds one response's usage into the session totals.
+func (l *Loop) recordUsage(u provider.Usage) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.goal = goal
-	l.turn, l.tokensIn, l.tokensOut = 0, 0, 0
-	l.lastFailed = false
-	l.pendingUser = nil
-}
-
-// setSession records the session id under lock.
-func (l *Loop) setSession(id string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sessionID = id
-}
-
-// recordResume loads a resumed session's identity and turn count under lock.
-func (l *Loop) recordResume(id, goal string, turns int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sessionID = id
-	l.goal = goal
-	l.turn = turns
+	l.usage = l.usage.Add(u)
+	if u.PromptTokens > 0 {
+		l.contextTokens = u.PromptTokens + u.CompletionTokens
+		l.estimateBase = len(l.messages)
+	}
 }
 
 // Start begins a fresh session for goal and runs the loop to completion, a
 // hard limit, a fatal error, or context cancellation.
 func (l *Loop) Start(ctx context.Context, systemPrompt, goal string) error {
-	l.startFresh(goal)
-	l.messages = []provider.Message{{Role: provider.RoleSystem, Content: systemPrompt}}
-	l.messages = append(l.messages, provider.Message{Role: provider.RoleUser, Content: goal})
+	l.mu.Lock()
+	l.goal = goal
+	l.turn = 0
+	l.usage = provider.Usage{}
+	l.contextTokens = 0
+	l.pendingUser = nil
+	l.mu.Unlock()
+	l.lastFailed = false
+	l.recentCalls = nil
+	l.messages = []provider.Message{
+		{Role: provider.RoleSystem, Content: systemPrompt},
+		{Role: provider.RoleUser, Content: goal},
+	}
+	l.engine.ResetSession()
 
 	if l.store != nil {
 		id, err := l.store.NewSession(goal)
 		if err != nil {
 			return fmt.Errorf("create session: %w", err)
 		}
-		l.setSession(id)
-		l.persistMessage(l.messages[0], nil, "")
-		l.persistMessage(l.messages[1], nil, "")
+		l.mu.Lock()
+		l.sessionID = id
+		l.mu.Unlock()
+		l.persistMessage(l.messages[0], nil)
+		l.persistMessage(l.messages[1], nil)
 	}
 	return l.run(ctx)
 }
 
-// Resume reloads a session's conversation and continues it.
-func (l *Loop) Resume(ctx context.Context, sessionID string) error {
+// Load reloads a session's conversation without running it, replacing the
+// stored system prompt with systemPrompt (instructions may have changed).
+func (l *Loop) Load(sessionID, systemPrompt string) error {
 	if l.store == nil {
 		return fmt.Errorf("cannot resume without a store")
 	}
-	goal, status, _, err := l.store.GetSession(sessionID)
+	goal, _, _, err := l.store.GetSession(sessionID)
 	if err != nil {
 		return fmt.Errorf("load session %s: %w", sessionID, err)
-	}
-	if status == "completed" {
-		return fmt.Errorf("session %s already completed", sessionID)
 	}
 	turns, err := l.store.ListTurns(sessionID)
 	if err != nil {
 		return err
 	}
-	l.messages = rebuildMessages(turns)
-	l.recordResume(sessionID, goal, len(turns))
-	return l.run(ctx)
+	msgs, usage, calls := rebuildMessages(turns)
+	if len(msgs) > 0 && msgs[0].Role == provider.RoleSystem && systemPrompt != "" {
+		msgs[0].Content = systemPrompt
+	}
+	l.messages = sanitizeHistory(msgs)
+	l.engine.ResetSession()
+	l.mu.Lock()
+	l.sessionID = sessionID
+	l.goal = goal
+	l.turn = calls
+	l.usage = usage
+	l.contextTokens = 0
+	l.mu.Unlock()
+	return nil
+}
+
+// Resume reloads a session's conversation and continues it. When the stored
+// conversation ends on a user message it is answered; otherwise the loop
+// waits for the next message.
+func (l *Loop) Resume(ctx context.Context, sessionID, systemPrompt string) error {
+	if err := l.Load(sessionID, systemPrompt); err != nil {
+		return err
+	}
+	if n := len(l.messages); n > 0 && l.messages[n-1].Role == provider.RoleUser {
+		return l.run(ctx)
+	}
+	l.emitState(StateIdle)
+	return nil
 }
 
 // Continue appends a follow-up user message to the active session and runs the
@@ -219,30 +311,50 @@ func (l *Loop) Continue(ctx context.Context, userInput string) error {
 	}
 	m := provider.Message{Role: provider.RoleUser, Content: userInput}
 	l.messages = append(l.messages, m)
-	l.lastFailed = false
-	l.persistMessage(m, nil, "")
+	l.persistMessage(m, nil)
 	return l.run(ctx)
 }
 
-// run is the bounded Plan-Act-Observe-Correct loop.
-func (l *Loop) run(ctx context.Context) error {
-	var runErr error
+// Retry drops everything after the most recent user message and runs again.
+func (l *Loop) Retry(ctx context.Context) error {
+	for i := len(l.messages) - 1; i > 0; i-- {
+		if l.messages[i].Role == provider.RoleUser {
+			l.messages = l.messages[:i+1]
+			return l.run(ctx)
+		}
+	}
+	return fmt.Errorf("nothing to retry")
+}
+
+// run is the bounded Plan-Act-Observe-Correct loop for one submitted message.
+// Turn and token bounds apply per run, so a long session never locks up.
+func (l *Loop) run(ctx context.Context) (runErr error) {
+	l.engine.BeginRun()
+	l.lastFailed = false
+	l.recentCalls = nil
+	l.fabricationNudges = 0
+	runTurns := 0
+	startTokens := l.TokensUsed()
+
 	defer func() {
-		if l.store != nil && l.sessionID != "" {
-			status := "stopped"
-			switch {
-			case runErr == nil:
-				status = "completed"
-			case errors.Is(runErr, context.Canceled):
-				status = "stopped"
-			default:
-				status = "error"
+		status := "idle"
+		var lim ErrLimit
+		switch {
+		case l.engine.Completed():
+			status = "completed"
+		case runErr == nil:
+		case errors.Is(runErr, context.Canceled):
+			status = "stopped"
+		case errors.As(runErr, &lim):
+			status = "idle"
+		default:
+			status = "error"
+		}
+		if id := l.SessionID(); l.store != nil && id != "" {
+			if status == "completed" {
+				_ = l.store.SetSessionSummary(id, l.engine.CompletionSummary())
 			}
-			if l.engine.Completed() {
-				status = "completed"
-				_ = l.store.SetSessionSummary(l.sessionID, l.engine.CompletionSummary())
-			}
-			_ = l.store.SetSessionStatus(l.sessionID, status)
+			_ = l.store.SetSessionStatus(id, status)
 		}
 	}()
 
@@ -252,49 +364,68 @@ func (l *Loop) run(ctx context.Context) error {
 			return err
 		}
 		if l.engine.Completed() {
-			l.emitState(StateCompleted)
-			return nil
-		}
-		if l.Turn() >= l.cfg.MaxTurns {
-			l.emitState(StateLimitHit)
-			return ErrFatal{fmt.Errorf("max turns (%d) reached", l.cfg.MaxTurns)}
-		}
-		if l.TokensUsed() >= l.cfg.MaxTokensBudget {
-			l.emitState(StateLimitHit)
-			return ErrFatal{fmt.Errorf("token budget (%d) exceeded", l.cfg.MaxTokensBudget)}
-		}
-
-		l.flushPendingUser(ctx)
-		if err := l.manageContext(ctx); err != nil {
-			l.log.Warn("context management degraded", "err", err)
-		}
-
-		if done, err := l.runProviderTurn(ctx); err != nil {
-			runErr = err
-			var fatal ErrFatal
-			if errors.As(err, &fatal) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				if errors.Is(err, context.Canceled) {
-					l.emitState(StateStopped)
-				} else {
-					l.emitState(StateError)
-					l.emit(Event{Kind: EventError, Err: err, Fatal: true})
-				}
-				return err
-			}
-			// Recoverable: report and continue to next turn.
-			l.emit(Event{Kind: EventError, Err: err, Fatal: false})
-			l.log.Warn("recoverable provider error", "err", err)
-			l.incTurn()
-			continue
-		} else if done {
-			// Assistant returned text with no tool calls: it has nothing
-			// further to act on. End the run cleanly.
+			l.emit(Event{Kind: EventDone, Text: l.engine.CompletionSummary(), Completed: true})
 			l.emitState(StateIdle)
 			return nil
 		}
-		l.incTurn()
+		if runTurns >= l.cfg.MaxTurns {
+			err := ErrLimit{fmt.Sprintf("max turns (%d) reached for this run — send a message to continue", l.cfg.MaxTurns)}
+			l.emit(Event{Kind: EventError, Err: err})
+			l.emitState(StateLimitHit)
+			return err
+		}
+		if b := l.cfg.MaxTokensBudget; b > 0 && l.TokensUsed()-startTokens >= b {
+			err := ErrLimit{fmt.Sprintf("token budget (%d) exhausted for this run — send a message to continue", b)}
+			l.emit(Event{Kind: EventError, Err: err})
+			l.emitState(StateLimitHit)
+			return err
+		}
+
+		l.flushPendingUser()
+		if err := l.manageContext(ctx, false); err != nil {
+			l.log.Warn("context management degraded", "err", err)
+		}
+
+		done, err := l.runProviderTurn(ctx)
+		runTurns++
+		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				l.emitState(StateStopped)
+				return ctx.Err()
+			}
+			var fatal ErrFatal
+			if errors.As(err, &fatal) {
+				l.emit(Event{Kind: EventError, Err: err, Fatal: true})
+				l.emitState(StateError)
+				return err
+			}
+			// Recoverable: report and continue to next turn.
+			l.emit(Event{Kind: EventError, Err: err})
+			l.log.Warn("recoverable provider error", "err", err)
+			continue
+		}
+		if done {
+			l.mu.Lock()
+			pending := len(l.pendingUser) > 0
+			l.mu.Unlock()
+			if pending {
+				// The user typed while the model was answering: deliver it.
+				continue
+			}
+			l.emitState(StateIdle)
+			return nil
+		}
 	}
 }
+
+// fabricatedMarker starts text in which a model invents a tool result.
+const fabricatedMarker = "<tool_response"
+
+// maxFabricationNudges bounds corrections for invented tool results per run.
+const maxFabricationNudges = 2
+
+// fabricationNudge tells the model that tool results come from the harness.
+const fabricationNudge = "[harness] You wrote a <tool_response> yourself. Tool results come only from the harness, never from you. To act, emit the tool call and stop; the real result will follow."
 
 // runProviderTurn performs one provider call and executes any returned tools.
 // It reports done=true when the assistant produced no tool calls (terminal).
@@ -304,90 +435,196 @@ func (l *Loop) runProviderTurn(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	l.addUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+	l.mu.Lock()
+	l.turn++
+	l.mu.Unlock()
 
 	assistant := resp.Message
 	assistant.Role = provider.RoleAssistant
-	l.messages = append(l.messages, assistant)
-	l.persistMessage(assistant, assistant.ToolCalls, "")
-	if assistant.Content != "" {
-		l.emit(Event{Kind: EventAssistantText, Text: assistant.Content})
+	// Small models sometimes write a <tool_response> themselves, inventing
+	// the result of a call. Only the harness produces results: drop the
+	// invented text (calls made before it are kept) and correct the model.
+	fabricated := false
+	if i := strings.Index(assistant.Content, fabricatedMarker); i >= 0 {
+		assistant.Content = strings.TrimSpace(assistant.Content[:i])
+		fabricated = true
 	}
+	l.messages = append(l.messages, assistant)
+	l.recordUsage(resp.Usage)
+	l.lastReasoning = assistant.Reasoning
+	l.persistAssistant(assistant, resp.Usage)
+	l.emit(Event{Kind: EventAssistantText, Text: assistant.Content, Usage: resp.Usage})
 
+	if len(assistant.ToolCalls) == 0 && fabricated && l.fabricationNudges < maxFabricationNudges {
+		l.fabricationNudges++
+		nudge := provider.Message{Role: provider.RoleUser, Content: fabricationNudge}
+		l.messages = append(l.messages, nudge)
+		l.persistMessage(nudge, nil)
+		l.emit(Event{Kind: EventSystem, Text: "model invented a tool result; asking it to call the tool instead"})
+		return false, nil
+	}
 	if len(assistant.ToolCalls) == 0 {
-		// No action taken: terminal for this run.
-		l.emit(Event{Kind: EventDone, Text: assistant.Content})
+		text := assistant.Content
+		if resp.Truncated() {
+			l.emit(Event{Kind: EventError, Err: fmt.Errorf("response hit the output limit (%d tokens) and was cut off", l.maxOutput())})
+		}
+		if strings.TrimSpace(text) == "" && strings.TrimSpace(assistant.Reasoning) == "" {
+			text = "(the model returned an empty response)"
+		}
+		l.emit(Event{Kind: EventDone, Text: text})
 		return true, nil
 	}
 
-	for _, tc := range assistant.ToolCalls {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	results := l.executeTools(ctx, assistant.ToolCalls, resp.Truncated())
+	for i, tc := range assistant.ToolCalls {
+		res, ran := results[i], true
+		if res.Tool == "" {
+			// Never executed (complete_goal ended the batch, or cancelled).
+			ran = false
+			res = tools.Result{Status: tools.StatusInterrupted, Tool: tc.Name, Stderr: "not executed"}
 		}
-		result := l.executeTool(ctx, tc)
-		if result.Status == tools.StatusFailure && l.engine.Tool(tc.Name) != nil && tc.Name != "complete_goal" {
+		obs := res.Observation()
+		if !ran {
+			obs = interruptedObservation
+		}
+		if ran && res.Status == tools.StatusFailure && tc.Name != "complete_goal" {
 			l.lastFailed = true
 		}
-		if l.store != nil && l.sessionID != "" {
-			_ = l.store.Emit(l.buildInteraction(tc, result))
-			l.persistToolResult(tc, result)
+		obs += l.doomLoopWarning(tc)
+		if l.store != nil && l.SessionID() != "" && ran {
+			if err := l.store.Emit(l.buildInteraction(tc, res)); err != nil {
+				l.log.Warn("emit interaction", "err", err)
+			}
 		}
-		if l.engine.Completed() {
-			break
-		}
+		l.appendToolResult(tc, res, obs)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	return false, nil
 }
 
+// executeTools runs a batch of tool calls. Read-only batches run in parallel
+// (bounded); anything that mutates runs sequentially in order. Results align
+// with calls; a zero Result marks a call that never executed.
+func (l *Loop) executeTools(ctx context.Context, calls []provider.ToolCall, truncated bool) []tools.Result {
+	results := make([]tools.Result, len(calls))
+	parallel := len(calls) > 1
+	for _, tc := range calls {
+		if !tools.IsReadOnly(tc.Name) {
+			parallel = false
+			break
+		}
+	}
+	if parallel {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for i, tc := range calls {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				results[i] = l.executeTool(ctx, tc, truncated)
+			}()
+		}
+		wg.Wait()
+		l.emitPlan()
+		return results
+	}
+	for i, tc := range calls {
+		if ctx.Err() != nil || l.engine.Completed() {
+			break
+		}
+		results[i] = l.executeTool(ctx, tc, truncated)
+		if tc.Name == "update_plan" {
+			l.emitPlan()
+		}
+	}
+	return results
+}
+
 // executeTool runs one tool call, wiring the approval gate and emitting
 // start/end events. It returns the structured result.
-func (l *Loop) executeTool(ctx context.Context, tc provider.ToolCall) tools.Result {
+func (l *Loop) executeTool(ctx context.Context, tc provider.ToolCall, truncated bool) tools.Result {
 	l.emitState(StateExecuting)
-	l.emit(Event{Kind: EventToolStart, ToolName: tc.Name, ToolArgs: json.RawMessage(tc.Arguments)})
-
 	args := json.RawMessage(tc.Arguments)
+	if len(strings.TrimSpace(tc.Arguments)) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	l.emit(Event{Kind: EventToolStart, ToolID: tc.ID, ToolName: tc.Name, ToolArgs: args})
+
+	var res tools.Result
 	if !json.Valid(args) {
-		res := tools.Result{
-			Status:    tools.StatusFailure,
-			Tool:      tc.Name,
-			Args:      args,
-			ToolError: "malformed JSON arguments",
-			Stderr:    "malformed JSON arguments: " + tc.Arguments,
+		detail := "malformed JSON arguments: " + firstLines(tc.Arguments, 5)
+		if truncated {
+			detail = "your response was cut off by the output token limit, so the tool arguments are incomplete JSON. " +
+				"Split the work into smaller pieces (e.g. several edit_file calls instead of one large write_file)."
 		}
-		l.emit(Event{Kind: EventToolEnd, ToolName: tc.Name, ToolArgs: args, Result: res})
-		return res
+		res = tools.Result{Status: tools.StatusFailure, Tool: tc.Name, Args: args, ToolError: "malformed JSON arguments", Stderr: detail}
+	} else {
+		res = l.engine.Run(ctx, tc.Name, args)
 	}
-	res := l.engine.Run(ctx, tc.Name, args)
-	if res.Status != tools.StatusFailure {
-		l.lastFailed = false
-	}
-	l.emit(Event{Kind: EventToolEnd, ToolName: tc.Name, ToolArgs: args, Result: res})
-	l.emitPlan()
+	l.emit(Event{Kind: EventToolEnd, ToolID: tc.ID, ToolName: tc.Name, ToolArgs: args, Result: res})
 	return res
 }
 
-// completeWithRetry calls the provider, retrying transient StatusErrors with
-// exponential backoff. Auth and other non-transient errors are fatal.
-func (l *Loop) completeWithRetry(ctx context.Context) (*provider.Response, error) {
-	req := provider.Request{
-		Messages:    l.messages,
-		Tools:       toolSpecs(l.engine),
-		Model:       l.cfg.Model,
-		MaxTokens:   4096,
-		Temperature: l.cfg.Temperature,
+// doomLoopWarning appends a nudge when the model repeats the identical call
+// three times in a row (a common failure mode of smaller local models).
+func (l *Loop) doomLoopWarning(tc provider.ToolCall) string {
+	sig := tc.Name + "\x00" + tc.Arguments
+	l.recentCalls = append(l.recentCalls, sig)
+	if len(l.recentCalls) > 3 {
+		l.recentCalls = l.recentCalls[len(l.recentCalls)-3:]
 	}
+	if len(l.recentCalls) == 3 && l.recentCalls[0] == sig && l.recentCalls[1] == sig {
+		return "\n[warning: this exact call has now been made 3 times in a row with the same result. Stop repeating it; take a different approach or explain what is blocking you.]\n"
+	}
+	return ""
+}
+
+// maxOutput returns the effective completion cap.
+func (l *Loop) maxOutput() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limits.MaxOutput > 0 {
+		return l.limits.MaxOutput
+	}
+	return 8192
+}
+
+// completeWithRetry calls the provider, retrying transient errors with
+// jittered exponential backoff (honouring Retry-After). Auth and other
+// non-transient errors are fatal.
+func (l *Loop) completeWithRetry(ctx context.Context) (*provider.Response, error) {
+	l.messages = sanitizeHistory(l.messages)
+	l.mu.Lock()
+	prov := l.prov
+	req := provider.Request{
+		Messages:      l.messages,
+		Tools:         toolSpecs(l.engine),
+		Model:         l.cfg.Model,
+		Temperature:   l.cfg.Temperature,
+		ReasoningEcho: l.limits.ReasoningEcho,
+	}
+	l.mu.Unlock()
+	req.MaxTokens = l.maxOutput()
+	if prov == nil {
+		return nil, ErrFatal{fmt.Errorf("no provider connected (use /connect)")}
+	}
+
 	var lastErr error
-	for attempt := 0; attempt < maxProviderRetries; attempt++ {
-		resp, err := l.prov.Complete(ctx, req, func(ev provider.Event) error {
+	for attempt := 0; attempt < maxProviderRetries(); attempt++ {
+		streamed := false
+		resp, err := prov.Complete(ctx, req, func(ev provider.Event) error {
 			switch ev.Type {
 			case provider.EventTextDelta:
-				l.emitState(StateStreaming)
+				if !streamed {
+					streamed = true
+					l.emitState(StateStreaming)
+				}
 				l.emit(Event{Kind: EventStreamDelta, Text: ev.Text})
 			case provider.EventReasoningDelta:
-				// Chain-of-thought streams live for display; it is never sent
-				// back to the provider. Keep the status on Thinking so the bar
-				// reflects that the model is still reasoning, not answering.
-				l.emitState(StateThinking)
 				l.emit(Event{Kind: EventReasoningDelta, Text: ev.Text})
 			}
 			return nil
@@ -399,23 +636,34 @@ func (l *Loop) completeWithRetry(ctx context.Context) (*provider.Response, error
 			return nil, ctx.Err()
 		}
 		var stErr *provider.StatusError
-		if errors.As(err, &stErr) {
+		var wait time.Duration
+		switch {
+		case errors.As(err, &stErr):
 			if stErr.IsAuth() {
-				return nil, ErrFatal{err}
+				return nil, ErrFatal{fmt.Errorf("%w — check the API key (/auth)", err)}
 			}
 			if !stErr.IsTransient() {
 				return nil, ErrFatal{err}
 			}
-		} else if !isTransientNet(err) {
+			wait = stErr.RetryAfter
+		case isTransientNet(err):
+		default:
 			return nil, ErrFatal{err}
 		}
 		lastErr = err
-		backoff := time.Duration(1<<attempt) * time.Second
-		l.log.Warn("transient provider error, backing off", "attempt", attempt+1, "backoff", backoff, "err", err)
+		if wait == 0 {
+			base := time.Duration(1<<attempt) * time.Second
+			wait = base + time.Duration(rand.Int64N(int64(base/2)+1))
+		}
+		l.log.Warn("transient provider error, backing off", "attempt", attempt+1, "backoff", wait, "err", err)
+		l.emit(Event{Kind: EventError, Err: fmt.Errorf("%v — retrying in %s", shortErr(err), wait.Round(time.Second))})
+		if streamed {
+			l.emit(Event{Kind: EventStreamReset})
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 	}
 	return nil, ErrFatal{fmt.Errorf("provider retries exhausted: %w", lastErr)}
@@ -425,76 +673,76 @@ func (l *Loop) completeWithRetry(ctx context.Context) (*provider.Response, error
 // assistant's chain-of-thought for this turn (when the backend exposed it) is
 // attached so the downstream engine can learn from it.
 func (l *Loop) buildInteraction(tc provider.ToolCall, res tools.Result) store.Interaction {
-	rc := res.ReturnCode
-	var reasoning string
-	if n := len(l.messages); n > 0 {
-		reasoning = l.messages[n-1].Reasoning
-	}
+	st := l.Stats()
 	return store.Interaction{
-		SessionID:        l.sessionID,
-		Turn:             l.turn,
+		SessionID:        l.SessionID(),
+		Turn:             st.Turn,
 		Timestamp:        time.Now().UTC(),
-		Goal:             l.goal,
+		Goal:             l.Goal(),
 		Tool:             tc.Name,
 		Args:             json.RawMessage(tc.Arguments),
 		Status:           res.Status,
 		Stdout:           res.Stdout,
 		Stderr:           res.Stderr,
-		ReturnCode:       rc,
+		ReturnCode:       res.ReturnCode,
 		DurationMS:       res.DurationMS,
 		Truncated:        res.Truncated,
 		ToolError:        res.ToolError,
 		Corrected:        l.lastFailed,
-		TokensPrompt:     l.tokensIn,
-		TokensCompletion: l.tokensOut,
+		TokensPrompt:     st.Usage.PromptTokens,
+		TokensCompletion: st.Usage.CompletionTokens,
 		SessionStatus:    "running",
-		Reasoning:        reasoning,
+		Reasoning:        l.lastReasoning,
 	}
 }
 
 // persistMessage writes a non-tool-result message to the store (best-effort).
-func (l *Loop) persistMessage(m provider.Message, toolCalls []provider.ToolCall, toolCallID string) {
-	if l.store == nil || l.sessionID == "" {
+func (l *Loop) persistMessage(m provider.Message, it *store.Interaction) {
+	id := l.SessionID()
+	if l.store == nil || id == "" {
 		return
 	}
 	var tcJSON string
-	if len(toolCalls) > 0 {
-		if b, err := json.Marshal(toolCalls); err == nil {
+	if len(m.ToolCalls) > 0 {
+		if b, err := json.Marshal(m.ToolCalls); err == nil {
 			tcJSON = string(b)
 		}
 	}
-	_ = l.store.AppendTurn(l.sessionID, l.turn, m.Role, m.Content, tcJSON, toolCallID, "", m.Reasoning, nil)
+	if err := l.store.AppendTurn(id, l.Turn(), m.Role, m.Content, tcJSON, m.ToolCallID, m.Name, m.Reasoning, it); err != nil {
+		l.log.Warn("persist message", "err", err)
+	}
 }
 
-// persistToolResult writes the assistant's tool call and the tool's result as
-// conversation rows (best-effort).
-func (l *Loop) persistToolResult(tc provider.ToolCall, res tools.Result) {
-	// The tool result message fed back to the model:
-	obs := res.Observation()
-	_ = l.store.AppendTurn(l.sessionID, l.turn, provider.RoleTool, obs, "", tc.ID, tc.Name, "", &store.Interaction{
+// persistAssistant stores an assistant turn with its token usage.
+func (l *Loop) persistAssistant(m provider.Message, u provider.Usage) {
+	l.persistMessage(m, &store.Interaction{TokensPrompt: u.PromptTokens, TokensCompletion: u.CompletionTokens})
+}
+
+// appendToolResult feeds the observation back into the conversation and
+// persists it.
+func (l *Loop) appendToolResult(tc provider.ToolCall, res tools.Result, obs string) {
+	msg := provider.Message{
+		Role: provider.RoleTool, Content: obs, ToolCallID: tc.ID, Name: tc.Name,
+		IsError: res.Status == tools.StatusFailure,
+	}
+	l.messages = append(l.messages, msg)
+	l.persistMessage(msg, &store.Interaction{
 		Status: res.Status, Stdout: res.Stdout, Stderr: res.Stderr,
 		ReturnCode: res.ReturnCode, DurationMS: res.DurationMS, Truncated: res.Truncated,
 		ToolError: res.ToolError, Corrected: l.lastFailed,
 	})
-	// Feed the observation back into the live conversation.
-	l.messages = append(l.messages, provider.Message{
-		Role: provider.RoleTool, Content: obs, ToolCallID: tc.ID, Name: tc.Name,
-	})
 }
 
 // flushPendingUser injects queued user interjections as user messages.
-func (l *Loop) flushPendingUser(ctx context.Context) {
+func (l *Loop) flushPendingUser() {
 	l.mu.Lock()
 	queued := l.pendingUser
 	l.pendingUser = nil
 	l.mu.Unlock()
-	if len(queued) == 0 {
-		return
-	}
 	for _, text := range queued {
 		m := provider.Message{Role: provider.RoleUser, Content: text}
 		l.messages = append(l.messages, m)
-		l.persistMessage(m, nil, "")
+		l.persistMessage(m, nil)
 	}
 }
 
@@ -513,40 +761,98 @@ func toolSpecs(e *tools.Engine) []provider.ToolSpec {
 	return out
 }
 
-// rebuildMessages reconstructs provider messages from persisted turns.
-func rebuildMessages(turns []store.Turn) []provider.Message {
-	var out []provider.Message
+// sanitizeHistory repairs a conversation so every provider accepts it: each
+// assistant tool call gets exactly one result (synthesizing an INTERRUPTED
+// result for calls that never ran), and orphan tool results are dropped.
+// Runs are stopped mid-batch routinely (ctrl+s, complete_goal), so this is
+// essential for Continue/Resume.
+func sanitizeHistory(msgs []provider.Message) []provider.Message {
+	out := make([]provider.Message, 0, len(msgs)+2)
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role == provider.RoleTool {
+			continue // orphan: its assistant call is handled below
+		}
+		out = append(out, m)
+		if m.Role != provider.RoleAssistant || len(m.ToolCalls) == 0 {
+			continue
+		}
+		// Gather the tool results that immediately follow this assistant turn.
+		results := map[string]provider.Message{}
+		j := i + 1
+		for ; j < len(msgs) && msgs[j].Role == provider.RoleTool; j++ {
+			if _, dup := results[msgs[j].ToolCallID]; !dup {
+				results[msgs[j].ToolCallID] = msgs[j]
+			}
+		}
+		for _, tc := range m.ToolCalls {
+			if r, ok := results[tc.ID]; ok {
+				out = append(out, r)
+			} else {
+				out = append(out, provider.Message{Role: provider.RoleTool, ToolCallID: tc.ID, Name: tc.Name, Content: interruptedObservation, IsError: true})
+			}
+		}
+		i = j - 1
+	}
+	return out
+}
+
+// rebuildMessages reconstructs provider messages from persisted turns, plus
+// the session's usage totals and provider-call count.
+func rebuildMessages(turns []store.Turn) ([]provider.Message, provider.Usage, int) {
+	var (
+		out   []provider.Message
+		usage provider.Usage
+		calls int
+	)
 	for _, t := range turns {
 		switch t.Role {
 		case provider.RoleTool:
 			out = append(out, provider.Message{
 				Role: provider.RoleTool, Content: t.Content, ToolCallID: t.ToolCallID, Name: t.ToolName,
+				IsError: t.Status == tools.StatusFailure,
 			})
 		default:
-			m := provider.Message{Role: t.Role, Content: t.Content}
+			m := provider.Message{Role: t.Role, Content: t.Content, Reasoning: t.Reasoning}
 			if t.ToolCalls != "" {
 				_ = json.Unmarshal([]byte(t.ToolCalls), &m.ToolCalls)
+			}
+			if t.Role == provider.RoleAssistant {
+				calls++
+				usage.PromptTokens += t.PromptTokens
+				usage.CompletionTokens += t.CompletionTokens
 			}
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, usage, calls
 }
 
 // isTransientNet reports whether a non-StatusError is likely transient (a
-// network-level failure worth one retry). Matching is deliberately precise: a
-// bare "timeout" substring would false-positive on tool args echoed inside a
-// server error message (e.g. a JSON "timeout_sec" field), which is not
-// transient and must fail fast rather than burn retries.
+// network-level failure worth a retry). Classification uses typed errors, not
+// substrings, so server messages that merely mention "timeout" fail fast.
 func isTransientNet(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := err.Error()
-	return strings.Contains(s, "connection refused") ||
-		strings.Contains(s, "i/o timeout") ||
-		strings.Contains(s, "context deadline exceeded") ||
-		strings.Contains(s, "Client.Timeout") ||
-		strings.Contains(s, "timeout awaiting") ||
-		strings.Contains(s, "EOF")
+	if errors.Is(err, provider.ErrStreamStalled) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var oe *net.OpError
+	return errors.As(err, &oe)
+}
+
+// shortErr renders an error on one line, clipped for the transcript.
+func shortErr(err error) string {
+	s := strings.ReplaceAll(err.Error(), "\n", " ")
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return s
 }

@@ -2,10 +2,13 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenAIStreamParsesTextAndUsage(t *testing.T) {
@@ -208,5 +211,140 @@ func TestAnthropicStreamParsesThinking(t *testing.T) {
 	}
 	if strings.Join(reasoning, "") != "hmm indeed" {
 		t.Fatalf("reasoning deltas = %v", reasoning)
+	}
+}
+
+func TestOpenAIToolCallsWithoutIndexOrID(t *testing.T) {
+	// Older Ollama builds omit index and id; ids must be synthesized so the
+	// result can be paired.
+	sse := strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"glob","arguments":"{\"pattern\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"*.go\"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sse))
+	}))
+	defer srv.Close()
+	resp, err := NewOpenAI(OpenAIConfig{Name: "t", BaseURL: srv.URL}).Complete(context.Background(), Request{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].ID == "" || resp.Message.ToolCalls[0].Arguments != `{"pattern":"*.go"}` {
+		t.Fatalf("calls = %+v", resp.Message.ToolCalls)
+	}
+}
+
+func TestOpenAISendsHeadersNullContentAndReasoningEcho(t *testing.T) {
+	var body string
+	var hdr http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body, hdr = string(b), r.Header
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	p := NewOpenAI(OpenAIConfig{Name: "t", BaseURL: srv.URL + "/", APIKey: "k", Headers: map[string]string{"Modal-Key": "mk"}})
+	_, err := p.Complete(context.Background(), Request{
+		ReasoningEcho: "reasoning_content",
+		Messages: []Message{
+			{Role: RoleUser, Content: "hi"},
+			{Role: RoleAssistant, Reasoning: "thought", ToolCalls: []ToolCall{{ID: "1", Name: "x", Arguments: ""}}},
+			{Role: RoleTool, ToolCallID: "1", Content: "r"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.Get("Modal-Key") != "mk" || hdr.Get("Authorization") != "Bearer k" {
+		t.Fatalf("headers = %v", hdr)
+	}
+	for _, want := range []string{`"content":null`, `"reasoning_content":"thought"`, `"arguments":"{}"`, `"tool_call_id":"1"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("request body missing %s: %s", want, body)
+		}
+	}
+}
+
+func TestAnthropicUsageCacheAndMerging(t *testing.T) {
+	var body string
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":1}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`data: {"type":"content_block_stop","index":0}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`,
+		`data: {"type":"message_stop"}`,
+	}, "\n\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		_, _ = w.Write([]byte(sse))
+	}))
+	defer srv.Close()
+	p := NewAnthropic(AnthropicConfig{APIKey: "k", BaseURL: srv.URL})
+	resp, err := p.Complete(context.Background(), Request{
+		Messages: []Message{
+			{Role: RoleSystem, Content: "sys"},
+			{Role: RoleUser, Content: "go"},
+			{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "a", Name: "x", Arguments: "{}"}, {ID: "b", Name: "y", Arguments: "{}"}}},
+			{Role: RoleTool, ToolCallID: "a", Content: "1"},
+			{Role: RoleTool, ToolCallID: "b", Content: "2", IsError: true},
+		},
+		Tools: []ToolSpec{{Name: "x", JSONSchema: map[string]any{"type": "object"}}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := resp.Usage
+	if u.PromptTokens != 105 || u.CacheReadTokens != 90 || u.CacheWriteTokens != 5 || u.CompletionTokens != 7 {
+		t.Fatalf("usage = %+v", u)
+	}
+	// Both tool results must share one user message, the second flagged.
+	if strings.Count(body, `"role":"user"`) != 2 || !strings.Contains(body, `"is_error":true`) {
+		t.Fatalf("tool results not merged: %s", body)
+	}
+	if strings.Count(body, `"cache_control"`) != 3 {
+		t.Fatalf("expected 3 cache breakpoints: %s", body)
+	}
+}
+
+func TestStreamStallIsDetected(t *testing.T) {
+	old := StreamIdleTimeout
+	StreamIdleTimeout = 200 * time.Millisecond
+	defer func() { StreamIdleTimeout = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	_, err := NewOpenAI(OpenAIConfig{Name: "t", BaseURL: srv.URL}).Complete(context.Background(), Request{}, nil)
+	if !errors.Is(err, ErrStreamStalled) {
+		t.Fatalf("expected ErrStreamStalled, got %v", err)
+	}
+}
+
+// TestQuotaErrorsAreNotRetried: credit/billing exhaustion is permanent even
+// when sent as 429, while plain rate limits stay retryable.
+func TestQuotaErrorsAreNotRetried(t *testing.T) {
+	cases := []struct {
+		code int
+		body string
+		want bool
+	}{
+		{429, `{"error":{"type":"rate_limit_error","message":"slow down"}}`, true},
+		{429, `{"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`, false},
+		{429, `{"error":{"code":"insufficient_quota"}}`, false},
+		{402, `payment required`, false},
+		{503, `overloaded`, true},
+	}
+	for _, c := range cases {
+		e := &StatusError{Provider: "p", StatusCode: c.code, Body: c.body}
+		if got := e.IsTransient(); got != c.want {
+			t.Errorf("%d %s: transient=%v want %v", c.code, c.body, got, c.want)
+		}
 	}
 }

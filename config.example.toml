@@ -1,0 +1,50 @@
+# sutracoder example config — copy to ~/.config/sutracoder/config.toml.
+# Precedence: flags > SUTRACODER_* env > this file > brand defaults.
+# (Product name, paths, env prefix, presets and defaults come from the brand:
+# see docs/WHITE_LABEL.md. A rebranded build uses its own names here.)
+
+provider = "llamacpp"         # any preset, catalog id, or [providers.*] name
+# model  = ""                 # empty = preset default / discovered
+mode     = "autonomous"       # or "supervised"
+
+max_turns = 100               # per run
+max_tokens_budget = 0         # cumulative per run; 0 = unlimited
+max_tool_output_bytes = 30720
+shell_timeout_sec = 120
+# context_limit = 0           # 0 = auto (models.dev catalog / server)
+# max_output_tokens = 0       # 0 = auto
+# shell = "/bin/bash"
+vault_contexts = ["sutracoder", "default"]
+instructions = []             # extra instruction files appended to the prompt
+show_thinking = true
+
+# Override a preset: point Ollama at a LAN box.
+[providers.ollama]
+base_url = "http://192.168.0.67:11434/v1"
+
+# Force the text tool protocol (auto-detected for llama.cpp templates that
+# report no tool support; set "native" or "text" to override).
+[providers.llamacpp]
+tool_mode = "text"
+
+# A second llama.cpp box: flavor enables llama-server probing (loaded model,
+# context size, template tool support) for a custom endpoint.
+# [providers.gpubox]
+# base_url = "http://192.168.0.80:8080/v1"
+# local = true
+# flavor = "llamacpp"
+
+# PAYG presets need nothing here beyond a key in env or the vault, e.g.
+# DEEPINFRA_API_KEY / OPENCODE_API_KEY in vault context "sutracoder" or "default".
+[providers.deepinfra]
+model = "Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo"
+
+# A custom OpenAI-compatible endpoint with secret headers (values are refs:
+# env:NAME, $NAME, vault:context/KEY, vault:KEY — never literal secrets).
+[providers.mymodal]
+kind = "openai"
+base_url = "https://example--serve.modal.run/v1"
+model = "my-model"
+headers = { "Modal-Key" = "vault:mymodal/MODAL_KEY", "Modal-Secret" = "vault:mymodal/MODAL_SECRET" }
+context_limit = 32768
+max_output_tokens = 4096

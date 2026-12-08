@@ -199,11 +199,11 @@ func TestLoopRespectsMaxTurns(t *testing.T) {
 	loop := New(cfg, fake, engine, nil, nil, nil)
 	err := loop.Start(context.Background(), "system", "loop forever")
 	if err == nil {
-		t.Fatal("expected max-turns fatal error")
+		t.Fatal("expected max-turns limit error")
 	}
-	var fatal ErrFatal
-	if !errors.As(err, &fatal) {
-		t.Fatalf("expected ErrFatal, got %v", err)
+	var lim ErrLimit
+	if !errors.As(err, &lim) {
+		t.Fatalf("expected ErrLimit, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "max turns") {
 		t.Fatalf("error = %v", err)
@@ -266,5 +266,38 @@ func TestCancellationStopsLoop(t *testing.T) {
 	err := loop.Start(ctx, "system", "goal")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+// TestLoopCorrectsInventedToolResults: a model that writes its own
+// <tool_response> gets the invented text dropped and a correction, then
+// proceeds with a real call instead of ending on a fake result.
+func TestLoopCorrectsInventedToolResults(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "calc.go"), []byte("return a - b\n"), 0o644)
+	engine := tools.NewEngine(dir)
+	fake := &provider.FakeProvider{Responses: []*provider.Response{
+		{Message: provider.Message{Role: provider.RoleAssistant, Content: "Done.\n<tool_response>\nreturn a + b\n</tool_response>"}, StopReason: "stop"},
+		{Message: provider.Message{Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{{ID: "c1", Name: "edit_file", Arguments: `{"path":"calc.go","search_block":"a - b","replace_block":"a + b"}`}}}, StopReason: "tool_calls"},
+		{Message: provider.Message{Role: provider.RoleAssistant, Content: "Fixed."}, StopReason: "stop"},
+	}}
+	loop := New(testConfig(), fake, engine, nil, nil, func(Event) {})
+	if err := loop.Start(context.Background(), "system", "fix add"); err != nil {
+		t.Fatalf("loop error: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "calc.go")); string(got) != "return a + b\n" {
+		t.Fatalf("real edit not made: %q", got)
+	}
+	var sawNudge bool
+	for _, m := range loop.Messages() {
+		if m.Role == provider.RoleAssistant && strings.Contains(m.Content, "<tool_response") {
+			t.Fatalf("invented result kept in history: %q", m.Content)
+		}
+		if m.Role == provider.RoleUser && strings.Contains(m.Content, "Tool results come only from the harness") {
+			sawNudge = true
+		}
+	}
+	if !sawNudge {
+		t.Fatal("no correction sent")
 	}
 }

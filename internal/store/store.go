@@ -9,6 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // CGO-free SQLite driver
@@ -51,7 +54,12 @@ type Store struct {
 // Open opens (creating if needed) the SQLite database at path and applies the
 // schema. The emitter writes JSONL to interactionsDir.
 func Open(dbPath, interactionsDir string) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	// WAL + NORMAL sync keeps per-turn inserts cheap; busy_timeout lets two
+	// sutracoder windows share the database.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -106,6 +114,7 @@ CREATE TABLE IF NOT EXISTS turns (
 	created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, idx);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
@@ -199,6 +208,10 @@ func (s *Store) AppendTurn(sessionID string, idx int, role, content string, tool
 		sessionID, idx, role, content, nullIfEmpty(toolCalls), nullIfEmpty(toolCallID),
 		nullIfEmpty(toolName), status, stdout, stderr, returncode, durationMS,
 		truncated, toolError, corrected, reasoningNS, promptTok, completionTok, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE sessions SET updated_at = ? WHERE id = ?`, time.Now().Unix(), sessionID)
 	return err
 }
 
@@ -220,11 +233,17 @@ type Turn struct {
 	ToolName   string
 	Status     string
 	ToolError  string
+	// Reasoning is the assistant's stored chain-of-thought.
+	Reasoning string
+	// PromptTokens / CompletionTokens are recorded on assistant turns.
+	PromptTokens     int
+	CompletionTokens int
 }
 
 // ListTurns returns a session's turns in order, for conversation replay.
 func (s *Store) ListTurns(sessionID string) ([]Turn, error) {
-	rows, err := s.db.Query(`SELECT idx, role, content, tool_calls, tool_call_id, tool_name, status, tool_error
+	rows, err := s.db.Query(`SELECT idx, role, content, tool_calls, tool_call_id, tool_name, status, tool_error,
+		reasoning, IFNULL(prompt_tokens,0), IFNULL(completion_tokens,0)
 		FROM turns WHERE session_id = ? ORDER BY id ASC`, sessionID)
 	if err != nil {
 		return nil, err
@@ -233,8 +252,9 @@ func (s *Store) ListTurns(sessionID string) ([]Turn, error) {
 	var out []Turn
 	for rows.Next() {
 		var t Turn
-		var content, toolCalls, toolCallID, toolName, status, toolError sql.NullString
-		if err := rows.Scan(&t.Idx, &t.Role, &content, &toolCalls, &toolCallID, &toolName, &status, &toolError); err != nil {
+		var content, toolCalls, toolCallID, toolName, status, toolError, reasoning sql.NullString
+		if err := rows.Scan(&t.Idx, &t.Role, &content, &toolCalls, &toolCallID, &toolName, &status, &toolError,
+			&reasoning, &t.PromptTokens, &t.CompletionTokens); err != nil {
 			return nil, err
 		}
 		t.Content = content.String
@@ -243,6 +263,7 @@ func (s *Store) ListTurns(sessionID string) ([]Turn, error) {
 		t.ToolName = toolName.String
 		t.Status = status.String
 		t.ToolError = toolError.String
+		t.Reasoning = reasoning.String
 		out = append(out, t)
 	}
 	return out, rows.Err()
@@ -263,7 +284,7 @@ func (s *Store) ListSessions(limit int) ([]SessionInfo, error) {
 		limit = 20
 	}
 	rows, err := s.db.Query(`SELECT id, goal, status, IFNULL(summary,''), created_at
-		FROM sessions ORDER BY created_at DESC LIMIT ?`, limit)
+		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +307,46 @@ func (s *Store) GetSession(id string) (goal, status, summary string, err error) 
 	err = s.db.QueryRow(`SELECT goal, status, IFNULL(summary,'') FROM sessions WHERE id = ?`, id).
 		Scan(&goal, &status, &summary)
 	return
+}
+
+// ResolveSessionID expands a unique id prefix (as shown in /sessions) to the
+// full session id.
+func (s *Store) ResolveSessionID(prefix string) (string, error) {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return "", fmt.Errorf("empty session id")
+	}
+	rows, err := s.db.Query(`SELECT id FROM sessions WHERE id LIKE ? ORDER BY updated_at DESC LIMIT 2`, prefix+"%")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+		ids = append(ids, id)
+	}
+	switch len(ids) {
+	case 0:
+		return "", fmt.Errorf("no session matches %q", prefix)
+	case 1:
+		return ids[0], nil
+	default:
+		return "", fmt.Errorf("session id %q is ambiguous", prefix)
+	}
+}
+
+// LatestSessionID returns the most recently active session, for --continue.
+func (s *Store) LatestSessionID() (string, error) {
+	var id string
+	err := s.db.QueryRow(`SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 1`).Scan(&id)
+	if err != nil {
+		return "", fmt.Errorf("no previous session")
+	}
+	return id, nil
 }
 
 // Close releases the database and the emitter.

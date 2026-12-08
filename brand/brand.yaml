@@ -1,0 +1,172 @@
+# brand.yaml — the white-label identity of this build.
+#
+# Everything user-visible that names the product lives here (or in the sibling
+# providers.yaml / theme.yaml / prompts/ / skills/ / commands/). This folder is
+# embedded into the binary as the default brand. To rebrand:
+#
+#   * build-time: edit this folder and rebuild, or
+#   * runtime:    copy the files you want to change into another folder and
+#                 run with --brand-dir <dir> (or <ENV_PREFIX>_BRAND_DIR=<dir>,
+#                 or drop them in <config dir>/brand/). Only the keys and files
+#                 you provide are overridden; everything else falls back to
+#                 the embedded defaults.
+#
+# Text values may use these placeholders: {{name}} {{display_name}}
+# {{binary}} {{author}} {{tagline}} {{homepage}} {{project_dir}}
+# {{config_home}} (full config folder path). The logo is not expanded.
+
+identity:
+  # name is the machine name: lower-case, no spaces. It seeds the defaults of
+  # binary, env_prefix and every path below.
+  name: sutracoder
+  # display_name is how the product refers to itself (system prompt, splash).
+  # Empty = name with a capital first letter.
+  display_name: ""
+  # binary is the command name shown in usage/help text. Keep it in step with
+  # .goreleaser.yaml (builds.binary) and the cmd/ directory you build.
+  binary: "{{name}}"
+  tagline: ""
+  description: a lean, provider-agnostic agentic coding CLI
+  author: vish.ganapathy
+  homepage: "https://claritypath.us"
+
+# env_prefix namespaces environment overrides: <PREFIX>_PROVIDER,
+# <PREFIX>_MODEL, <PREFIX>_BRAND_DIR, … Defaults to upper(name).
+env_prefix: ""
+
+paths:
+  # Folder under $XDG_CONFIG_HOME (~/.config) holding config, global
+  # AGENTS.md, commands/ and skills/.
+  config_dir: "{{name}}"
+  # User config file name inside config_dir (TOML).
+  config_file: config.toml
+  # Folder under $XDG_DATA_HOME (~/.local/share) for the DB and logs.
+  data_dir: "{{name}}"
+  # Per-project folder at the workspace root (commands/, skills/).
+  project_dir: ".{{name}}"
+  db_file: "{{name}}.db"
+  log_file: "{{name}}.log"
+  # Prefix of the temp files used for atomic writes.
+  temp_prefix: ".{{name}}-"
+  # Session exports default to <export_prefix><session-id>.md.
+  export_prefix: "{{name}}-"
+
+splash:
+  # The wordmark shown at the top of the TUI. Either inline text here or
+  # logo_file (a path relative to the brand folder; wins when set).
+  logo: |2
+    ╭──────────────────────────────────────────────────────────────╮
+    │       ▀  ▀                                                   │
+    │   ▄▀▀ █  █ ▀█▀ █▀▄ ▄▀▄   ▄▀▀ ▄▀▄ █▀▄ █▀▀ █▀▄                 │
+    │   ▀▀▄ █  █  █  █▀▄ █▀█   █   █ █ █ █ █▀▀ █▀▄                 │
+    │   ▀▀   ▀▀   ▀  ▀ ▀ ▀ ▀    ▀▀  ▀  ▀▀  ▀▀▀ ▀ ▀                 │
+    ╰──────────────────────────────────────────────────────────────╯
+  logo_file: ""
+  show_version: true
+  # Credit line under the logo; empty hides it.
+  credit: "A claritypath.us product. dev:{{author}}"
+  # Extra lines shown after the credit (e.g. a tagline or a support URL).
+  lines: []
+  # Input box placeholder and prompt marker.
+  placeholder: "ask anything · /help for commands · !cmd runs shell · @file attaches"
+  prompt: "› "
+  # Status-bar text while nothing is connected yet.
+  starting: "starting {{name}}…"
+
+# User-Agent for outbound metadata requests (models.dev catalog).
+user_agent: "{{name}}"
+
+# Webenv vault contexts searched, in order, for provider keys (users can
+# override with vault_contexts in config.toml).
+vault_contexts: ["{{name}}", default]
+
+# Runtime defaults. Every key here is also a config.toml key, and config.toml,
+# env vars and flags all win over these. The default provider lives in
+# providers.yaml.
+defaults:
+  mode: autonomous            # autonomous | supervised
+  max_turns: 100
+  max_tokens_budget: 0        # 0 = unlimited
+  max_tool_output_bytes: 30720
+  shell_timeout_sec: 120
+  context_limit: 0            # 0 = auto
+  max_output_tokens: 0        # 0 = auto
+  temperature: 0              # 0 = provider default
+  show_thinking: true
+  shell: ""                   # "" = bash on $PATH, else sh
+  instructions: []            # extra instruction files for every session
+
+prompts:
+  # Paths relative to the brand folder.
+  system: prompts/system.md   # base system prompt (--system-prompt overrides)
+  init: prompts/init.md       # what /init asks the agent to do
+  compact: prompts/compact.md # system prompt of the history summarizer
+  skills: prompts/skills.md   # preamble of the skills list in the system prompt
+
+instructions:
+  # Per-directory instruction files, in preference order (the first present
+  # wins in each directory from the git root down to the workspace).
+  file_names: [AGENTS.md, CLAUDE.md]
+  # Global instruction file inside config_dir.
+  global_file: AGENTS.md
+  max_file_bytes: 24576
+  max_total_bytes: 65536
+  max_mention_bytes: 65536
+
+commands:
+  # Ship the markdown commands in the brand's commands/ folder.
+  bundled: true
+  # Project-relative folders scanned for *.md slash commands (first wins).
+  project_dirs:
+    - "{{project_dir}}/commands"
+    - .opencode/command
+    - .opencode/commands
+    - .claude/commands
+  # Global folders; "~" is the home dir, {{config_home}} the full path of
+  # config_dir (e.g. ~/.config/sutracoder).
+  global_dirs:
+    - "{{config_home}}/commands"
+    - ~/.config/opencode/command
+    - ~/.config/opencode/commands
+    - ~/.claude/commands
+
+skills:
+  enabled: true
+  # Ship the skills in the brand's skills/ folder.
+  bundled: true
+  # Folders holding <skill>/SKILL.md (Agent Skills format). Project first.
+  project_dirs:
+    - "{{project_dir}}/skills"
+    - .claude/skills
+    - .agents/skills
+  global_dirs:
+    - "{{config_home}}/skills"
+    - ~/.claude/skills
+  # Only these skills are offered when non-empty.
+  allow: []
+  # These skills are never offered.
+  deny: []
+  # Size cap on a loaded SKILL.md / resource file.
+  max_bytes: 65536
+
+tools:
+  read_default_lines: 2000
+  grep_max_results: 200
+  glob_max_results: 300
+  ls_max_entries: 500
+  # Undo history depth.
+  max_checkpoints: 20
+  # Directories pruned from grep / glob / ls.
+  skip_dirs: [node_modules, .git, vendor, dist, target, .venv, venv, __pycache__,
+    .next, .cache, .mypy_cache, .pytest_cache, .ruff_cache, .tox, .gradle, .idea]
+  # Extra Go regexps for shell commands that always need confirmation. These
+  # add to the built-in safety list; they cannot remove from it.
+  shell_confirm_patterns: []
+
+agent:
+  # Compact history when the prompt reaches this fraction of the window.
+  compact_ratio: 0.8
+  # Most recent messages always kept verbatim when compacting.
+  compact_keep_recent: 6
+  # Retries of transient provider errors within one turn.
+  provider_retries: 4

@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,20 +8,28 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 )
 
 // OpenAIConfig configures the OpenAI-compatible chat-completions adapter.
-// The same adapter serves marg, api.openai.com, and Ollama's /v1 surface
-// purely by varying BaseURL and credentials.
+// The same adapter serves llama.cpp, marg, Ollama, DeepInfra, OpenRouter,
+// OpenCode Go, Groq and any other /v1/chat/completions endpoint purely by
+// varying BaseURL, credentials, and headers.
 type OpenAIConfig struct {
 	// Name is the canonical provider name reported by Name().
 	Name string
-	// BaseURL is the API root, e.g. "http://127.0.0.1:8010/v1" for marg.
+	// BaseURL is the API root, e.g. "http://127.0.0.1:8080/v1".
 	BaseURL string
 	// APIKey is sent as a Bearer token; may be empty for unauthenticated
-	// local endpoints such as Ollama.
+	// local endpoints such as llama.cpp or Ollama.
 	APIKey string
+	// Headers are extra request headers (e.g. Modal-Key / Modal-Secret).
+	Headers map[string]string
+	// DefaultModel is used when a request does not name a model.
+	DefaultModel string
+	// NoStreamUsage omits stream_options for backends that reject it.
+	NoStreamUsage bool
 	// HTTPClient overrides the default HTTP client (tests inject fakes).
 	HTTPClient *http.Client
 }
@@ -36,8 +43,9 @@ type OpenAIProvider struct {
 // NewOpenAI constructs an OpenAI-compatible provider.
 func NewOpenAI(cfg OpenAIConfig) *OpenAIProvider {
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 0}
+		cfg.HTTPClient = defaultHTTPClient
 	}
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/")
 	return &OpenAIProvider{cfg: cfg}
 }
 
@@ -46,15 +54,12 @@ func (p *OpenAIProvider) Name() string { return p.cfg.Name }
 
 // openAIRequest is the wire format for POST {base}/chat/completions.
 type openAIRequest struct {
-	Model       string          `json:"model"`
-	Messages    []openAIMessage `json:"messages"`
-	Tools       []openAITool    `json:"tools,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	Stream      bool            `json:"stream"`
-	// StreamOptions asks OpenAI-compatible backends to include usage in the
-	// final stream chunk. Backends that reject the field still work; usage
-	// then stays zero.
+	Model         string               `json:"model"`
+	Messages      []map[string]any     `json:"messages"`
+	Tools         []openAITool         `json:"tools,omitempty"`
+	MaxTokens     int                  `json:"max_tokens,omitempty"`
+	Temperature   *float64             `json:"temperature,omitempty"`
+	Stream        bool                 `json:"stream"`
 	StreamOptions *openAIStreamOptions `json:"stream_options,omitempty"`
 }
 
@@ -62,23 +67,15 @@ type openAIStreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
-type openAIMessage struct {
-	Role       string        `json:"role"`
-	Content    string        `json:"content"`
-	ToolCalls  []openAIToolC `json:"tool_calls,omitempty"`
-	ToolCallID string        `json:"tool_call_id,omitempty"`
+type openAIFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
-type openAIToolC struct {
-	ID   string `json:"id"`
-	Type string `json:"type"`
-	// Index appears only in streaming deltas, never in requests; omitempty
-	// keeps it off the wire when serializing tool_calls back to the API.
-	Index    int `json:"index,omitempty"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
+type openAIToolCall struct {
+	ID       string         `json:"id"`
+	Type     string         `json:"type"`
+	Function openAIFunction `json:"function"`
 }
 
 type openAITool struct {
@@ -90,17 +87,29 @@ type openAITool struct {
 	} `json:"function"`
 }
 
-// openAIStreamChunk is one SSE payload from the streaming endpoint.
+// openAIStreamChunk is one SSE payload from the streaming endpoint, decoded
+// directly into typed fields (no intermediate map round-trips).
 type openAIStreamChunk struct {
-	ID      string `json:"id"`
 	Choices []struct {
-		Index        int    `json:"index"`
-		Delta        any    `json:"delta"`
+		Index int `json:"index"`
+		Delta struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
+				Index    *int           `json:"index"`
+				ID       string         `json:"id"`
+				Function openAIFunction `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -108,16 +117,41 @@ type openAIStreamChunk struct {
 	} `json:"error"`
 }
 
-// toWire converts normalized messages to the OpenAI wire format.
-func toWire(msgs []Message) []openAIMessage {
-	out := make([]openAIMessage, 0, len(msgs))
+// toWire converts normalized messages to the OpenAI wire format. Maps are
+// used so optional fields (null content, echoed reasoning) can be shaped per
+// message without a combinatorial set of structs.
+func toWire(msgs []Message, reasoningEcho string) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
 	for _, m := range msgs {
-		wm := openAIMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
-		for _, tc := range m.ToolCalls {
-			oc := openAIToolC{ID: tc.ID, Type: "function"}
-			oc.Function.Name = tc.Name
-			oc.Function.Arguments = tc.Arguments
-			wm.ToolCalls = append(wm.ToolCalls, oc)
+		wm := map[string]any{"role": m.Role}
+		switch m.Role {
+		case RoleAssistant:
+			if len(m.ToolCalls) > 0 {
+				calls := make([]openAIToolCall, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					args := tc.Arguments
+					if strings.TrimSpace(args) == "" {
+						args = "{}"
+					}
+					calls = append(calls, openAIToolCall{ID: tc.ID, Type: "function", Function: openAIFunction{Name: tc.Name, Arguments: args}})
+				}
+				wm["tool_calls"] = calls
+				if m.Content == "" {
+					wm["content"] = nil
+				} else {
+					wm["content"] = m.Content
+				}
+			} else {
+				wm["content"] = m.Content
+			}
+			if reasoningEcho != "" && m.Reasoning != "" {
+				wm[reasoningEcho] = m.Reasoning
+			}
+		case RoleTool:
+			wm["content"] = m.Content
+			wm["tool_call_id"] = m.ToolCallID
+		default:
+			wm["content"] = m.Content
 		}
 		out = append(out, wm)
 	}
@@ -138,40 +172,65 @@ func wireTools(specs []ToolSpec) []openAITool {
 }
 
 // streamToolAssembler incrementally rebuilds tool calls from indexed deltas.
+// Backends that omit the index (older Ollama) are handled by treating a new
+// id as a new call and an id-less fragment as a continuation of the last.
 type streamToolAssembler struct {
-	calls map[int]*openAIToolC
+	calls map[int]*ToolCall
 	order []int
 }
 
 func newToolAssembler() *streamToolAssembler {
-	return &streamToolAssembler{calls: map[int]*openAIToolC{}}
+	return &streamToolAssembler{calls: map[int]*ToolCall{}}
 }
 
-func (a *streamToolAssembler) add(d openAIToolC) {
-	c, ok := a.calls[d.Index]
+func (a *streamToolAssembler) add(index *int, id string, fn openAIFunction) {
+	var idx int
+	switch {
+	case index != nil:
+		idx = *index
+	case len(a.order) == 0:
+		idx = 0
+	default:
+		last := a.order[len(a.order)-1]
+		idx = last
+		if id != "" && a.calls[last].ID != "" && a.calls[last].ID != id {
+			idx = last + 1
+		}
+	}
+	c, ok := a.calls[idx]
 	if !ok {
-		nc := openAIToolC{ID: d.ID, Type: "function"}
-		c = &nc
-		a.calls[d.Index] = c
-		a.order = append(a.order, d.Index)
+		c = &ToolCall{}
+		a.calls[idx] = c
+		a.order = append(a.order, idx)
 	}
-	if d.ID != "" {
-		c.ID = d.ID
+	if id != "" {
+		c.ID = id
 	}
-	if d.Function.Name != "" {
-		c.Function.Name += d.Function.Name
+	// Most backends send the name once; some repeat it on every fragment.
+	if fn.Name != "" && fn.Name != c.Name {
+		c.Name += fn.Name
 	}
-	c.Function.Arguments += d.Function.Arguments
+	c.Arguments += fn.Arguments
 }
 
+// toolCalls returns the assembled calls in index order, synthesizing ids for
+// backends that never send one (the id is required to pair results).
 func (a *streamToolAssembler) toolCalls() []ToolCall {
 	if len(a.order) == 0 {
 		return nil
 	}
-	out := make([]ToolCall, 0, len(a.order))
-	for _, idx := range a.order {
-		c := a.calls[idx]
-		out = append(out, ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments})
+	idxs := append([]int(nil), a.order...)
+	sort.Ints(idxs)
+	out := make([]ToolCall, 0, len(idxs))
+	for i, idx := range idxs {
+		c := *a.calls[idx]
+		if c.Name == "" {
+			continue
+		}
+		if c.ID == "" {
+			c.ID = fmt.Sprintf("call_%d_%s", i, randSuffix())
+		}
+		out = append(out, c)
 	}
 	return out
 }
@@ -181,37 +240,38 @@ func (a *streamToolAssembler) toolCalls() []ToolCall {
 func (p *OpenAIProvider) Complete(ctx context.Context, req Request, onDelta func(Event) error) (*Response, error) {
 	body := openAIRequest{
 		Model:     req.Model,
-		Messages:  toWire(req.Messages),
+		Messages:  toWire(req.Messages, req.ReasoningEcho),
 		Tools:     wireTools(req.Tools),
 		MaxTokens: req.MaxTokens,
 		Stream:    true,
 	}
 	if body.Model == "" {
-		body.Model = defaultModel(p.cfg.Name)
+		body.Model = p.cfg.DefaultModel
 	}
-	if req.MaxTokens == 0 {
-		body.MaxTokens = 4096
+	if body.MaxTokens == 0 {
+		body.MaxTokens = 8192
 	}
 	if req.Temperature > 0 {
 		t := req.Temperature
 		body.Temperature = &t
 	}
-	body.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
+	if !p.cfg.NoStreamUsage {
+		body.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
+	}
 
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(sctx, http.MethodPost, p.cfg.BaseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	if p.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
-	}
+	p.authorize(httpReq)
 
 	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
@@ -220,28 +280,70 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req Request, onDelta func
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, &StatusError{StatusCode: resp.StatusCode, Body: string(b), Provider: p.cfg.Name}
+		return nil, &StatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(b)), Provider: p.cfg.Name, RetryAfter: parseRetryAfter(resp.Header)}
 	}
 
 	var (
 		assembler  = newToolAssembler()
+		splitter   thinkSplitter
 		text       strings.Builder
 		reasoning  strings.Builder
 		usage      Usage
 		finish     string
-		sawSuccess bool
+		sawPayload bool
+		aborted    bool
 	)
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
+	// While a reply still looks like it may be a text-encoded tool call,
+	// visible deltas are held back so raw JSON never flashes on screen; they
+	// are released as soon as the text diverges, or at the end if no call
+	// was rescued.
+	hold := newCallHold(len(req.Tools) > 0)
+	send := func(typ EventType, s string) error {
+		if s == "" || onDelta == nil || aborted {
+			return nil
 		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
+		if err := onDelta(Event{Type: typ, Text: s}); err != nil {
+			if errors.Is(err, ErrStreamAborted) {
+				aborted = true
+				return nil
+			}
+			return err
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		return nil
+	}
+	emit := func(typ EventType, s string) error {
+		if s == "" {
+			return nil
+		}
+		if typ == EventTextDelta {
+			text.WriteString(s)
+			s = hold.feed(s)
+			if s == "" {
+				return nil
+			}
+		} else {
+			reasoning.WriteString(s)
+		}
+		if onDelta == nil || aborted {
+			return nil
+		}
+		if err := onDelta(Event{Type: typ, Text: s}); err != nil {
+			if errors.Is(err, ErrStreamAborted) {
+				aborted = true
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+
+	sse := newSSEReader(resp.Body, cancel)
+	defer sse.close()
+	for !aborted {
+		data, ok := sse.next()
+		if !ok {
+			break
+		}
 		if data == "[DONE]" {
 			break
 		}
@@ -252,96 +354,186 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req Request, onDelta func
 		if chunk.Error != nil {
 			return nil, fmt.Errorf("provider %s stream error: %s", p.cfg.Name, chunk.Error.Message)
 		}
+		sawPayload = true
 		if chunk.Usage != nil {
-			usage = Usage{PromptTokens: chunk.Usage.PromptTokens, CompletionTokens: chunk.Usage.CompletionTokens}
+			usage.PromptTokens = chunk.Usage.PromptTokens
+			usage.CompletionTokens = chunk.Usage.CompletionTokens
+			if chunk.Usage.PromptTokensDetails != nil {
+				usage.CacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
 		}
 		for _, c := range chunk.Choices {
 			if c.FinishReason != "" {
 				finish = c.FinishReason
 			}
-			if c.Delta == nil {
-				continue
+			d := c.Delta
+			// Reasoning models emit chain-of-thought under reasoning_content
+			// (llama.cpp, DeepSeek, Kimi) or reasoning (OpenRouter, Ollama).
+			rc := d.ReasoningContent
+			if rc == "" {
+				rc = d.Reasoning
 			}
-			deltaMap, ok := c.Delta.(map[string]any)
-			if !ok {
-				continue
+			if err := emit(EventReasoningDelta, rc); err != nil {
+				return nil, err
 			}
-			if content, ok := deltaMap["content"].(string); ok && content != "" {
-				text.WriteString(content)
-				if onDelta != nil {
-					if err := onDelta(Event{Type: EventTextDelta, Text: content}); err != nil {
-						if errors.Is(err, ErrStreamAborted) {
-							break
-						}
-						return nil, err
-					}
+			if d.Content != "" {
+				vis, think := splitter.feed(d.Content)
+				if err := emit(EventReasoningDelta, think); err != nil {
+					return nil, err
+				}
+				if err := emit(EventTextDelta, vis); err != nil {
+					return nil, err
 				}
 			}
-			// Reasoning models (DeepSeek-R1 and friends, served by llama.cpp)
-			// emit their chain-of-thought under reasoning_content; some
-			// backends use reasoning. Capture and stream both, display-only.
-			for _, key := range [...]string{"reasoning_content", "reasoning"} {
-				if rc, ok := deltaMap[key].(string); ok && rc != "" {
-					reasoning.WriteString(rc)
-					if onDelta != nil {
-						if err := onDelta(Event{Type: EventReasoningDelta, Text: rc}); err != nil {
-							if errors.Is(err, ErrStreamAborted) {
-								break
-							}
-							return nil, err
-						}
-					}
-				}
-			}
-			if rawTC, ok := deltaMap["tool_calls"].([]any); ok {
-				for _, item := range rawTC {
-					m, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					var d openAIToolC
-					if b, err := json.Marshal(m); err == nil {
-						_ = json.Unmarshal(b, &d)
-					}
-					if idx, ok := m["index"].(float64); ok {
-						d.Index = int(idx)
-					}
-					assembler.add(d)
-				}
+			for _, tc := range d.ToolCalls {
+				assembler.add(tc.Index, tc.ID, tc.Function)
 			}
 		}
-		sawSuccess = true
 	}
-	if err := scanner.Err(); err != nil {
+	if err := sse.Err(); err != nil && !aborted && ctx.Err() == nil {
 		return nil, fmt.Errorf("provider %s stream read: %w", p.cfg.Name, err)
 	}
-	if !sawSuccess && finish == "" {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	vis, think := splitter.flush()
+	_ = emit(EventReasoningDelta, think)
+	_ = emit(EventTextDelta, vis)
+	if !sawPayload {
 		return nil, fmt.Errorf("provider %s: empty stream response", p.cfg.Name)
 	}
 
 	msg := Message{Role: RoleAssistant, Content: text.String(), Reasoning: reasoning.String(), ToolCalls: assembler.toolCalls()}
+	if len(msg.ToolCalls) == 0 && len(req.Tools) > 0 {
+		// The server's template emitted the calls as text (Hermes tags or
+		// bare JSON) without parsing them into tool_calls; rescue them.
+		msg.Content, msg.ToolCalls = RescueToolCalls(msg.Content, req.Tools)
+	}
+	// Anything still held was never shown: display the visible remainder
+	// (minus rescued calls), or the whole text if it was not a call.
+	if held := hold.release(); held != "" {
+		out := held
+		if len(msg.ToolCalls) > 0 {
+			out = msg.Content
+		}
+		if err := send(EventTextDelta, out); err != nil {
+			return nil, err
+		}
+	}
 	stop := finish
 	if stop == "" && len(msg.ToolCalls) > 0 {
 		stop = "tool_calls"
 	}
-	if onDelta != nil {
+	if onDelta != nil && !aborted {
 		_ = onDelta(Event{Type: EventDone})
 	}
 	return &Response{Message: msg, Usage: usage, StopReason: stop}, nil
 }
 
-// defaultModel returns a sensible default model name per provider.
-func defaultModel(name string) string {
-	switch name {
-	case "marg":
-		return "default"
-	case "llamacpp":
-		// llama.cpp serves whatever model it was loaded with and ignores the
-		// request's model field; send a neutral placeholder.
-		return "local"
-	case "ollama":
-		return "llama3.1"
-	default:
-		return "gpt-4o-mini"
+// authorize applies the bearer token and any extra headers.
+func (p *OpenAIProvider) authorize(r *http.Request) {
+	if p.cfg.APIKey != "" {
+		r.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 	}
+	for k, v := range p.cfg.Headers {
+		if v != "" {
+			r.Header.Set(k, v)
+		}
+	}
+}
+
+// ListModels returns the ids served at GET {base}/models.
+func (p *OpenAIProvider) ListModels(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.BaseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	p.authorize(req)
+	resp, err := p.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("provider %s: %w", p.cfg.Name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, &StatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(b)), Provider: p.cfg.Name}
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		// Ollama's native shape, in case a base URL points at /api.
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode models: %w", err)
+	}
+	ids := make([]string, 0, len(payload.Data)+len(payload.Models))
+	for _, d := range payload.Data {
+		ids = append(ids, d.ID)
+	}
+	for _, m := range payload.Models {
+		ids = append(ids, m.Name)
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// callHold buffers the start of a reply while it could still be a tool call
+// written as text ({…}, […], a ```json fence, or <tool_call>).
+type callHold struct {
+	active bool
+	buf    strings.Builder
+}
+
+// newCallHold returns a hold that is active only when tools were offered.
+func newCallHold(active bool) *callHold { return &callHold{active: active} }
+
+// feed returns the text to display now: "" while holding, the held prefix
+// plus s once the reply has diverged from a call shape.
+func (h *callHold) feed(s string) string {
+	if !h.active {
+		return s
+	}
+	h.buf.WriteString(s)
+	if mayBeTextCall(h.buf.String()) {
+		return ""
+	}
+	h.active = false
+	out := h.buf.String()
+	h.buf.Reset()
+	return out
+}
+
+// release returns and clears anything still held.
+func (h *callHold) release() string {
+	out := h.buf.String()
+	h.buf.Reset()
+	h.active = false
+	return out
+}
+
+// mayBeTextCall reports whether a reply prefix could still become a
+// text-encoded tool call.
+func mayBeTextCall(prefix string) bool {
+	t := strings.TrimLeft(prefix, " \t\r\n")
+	switch {
+	case t == "":
+		return true
+	case t[0] == '{' || t[0] == '[':
+		return true
+	case strings.HasPrefix(t, toolCallOpen) || strings.HasPrefix(toolCallOpen, t):
+		return true
+	case strings.HasPrefix(t, "```"):
+		nl := strings.IndexByte(t, '\n')
+		if nl < 0 {
+			lang := strings.TrimSpace(t[3:])
+			return lang == "" || strings.HasPrefix("json", lang) || strings.HasPrefix("tool_call", lang)
+		}
+		rest := strings.TrimLeft(t[nl+1:], " \t\r\n")
+		return rest == "" || rest[0] == '{' || rest[0] == '['
+	}
+	return false
 }

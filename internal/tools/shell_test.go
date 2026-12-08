@@ -59,7 +59,7 @@ func TestShellSuccessAndFailure(t *testing.T) {
 func TestShellApprovalGateOnDenylist(t *testing.T) {
 	e := newTestEngine(t)
 	// Approver that always declines.
-	e.Approver = func(Call) bool { return false }
+	e.Approver = func(_ context.Context, _ Call) bool { return false }
 	res := mustRun(t, e, "execute_shell", map[string]any{"command": "sudo rm -rf /"})
 	if res.Status != StatusFailure || !strings.Contains(res.Stderr, "declined") {
 		t.Fatalf("expected declined denylist command, got %+v", res)
@@ -69,7 +69,7 @@ func TestShellApprovalGateOnDenylist(t *testing.T) {
 func TestShellApprovalAllowed(t *testing.T) {
 	e := newTestEngine(t)
 	approved := false
-	e.Approver = func(Call) bool { approved = true; return true }
+	e.Approver = func(_ context.Context, _ Call) bool { approved = true; return true }
 	// git push -f is denylisted (triggers the gate) and harmless to attempt in
 	// a non-repo temp dir. We assert the gate opened, not that git succeeded.
 	res := mustRun(t, e, "execute_shell", map[string]any{"command": "git push -f"})
@@ -85,7 +85,7 @@ func TestSupervisedGatesEdits(t *testing.T) {
 	e := newTestEngine(t)
 	e.Supervised = true
 	declined := false
-	e.Approver = func(Call) bool { declined = true; return false }
+	e.Approver = func(_ context.Context, _ Call) bool { declined = true; return false }
 	res := mustRun(t, e, "write_file", map[string]any{"path": "f.txt", "content": "x"})
 	if res.Status != StatusFailure || !declined {
 		t.Fatalf("expected supervised decline on write, got %+v declined=%v", res, declined)
