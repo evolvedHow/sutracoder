@@ -10,3 +10,5 @@
 .DS_Store
 .idea/
 .vscode/
+# Windows download metadata
+*:Zone.Identifier
